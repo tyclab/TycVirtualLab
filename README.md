@@ -46,11 +46,16 @@ arithmetic and frame history. Exoy uses `device prepare exoy-one` with its own
 application image; inspect its selector inventory and declared execution boundary.
 Use `generate --profile` for each device to retain its input units and channel count.
 
-GLORB also has an [original ESP32-S3 firmware backend](docs/glorb-original.md),
+GLORB also has an [original effect-routine backend](docs/glorb-original.md),
 paired with the source host for byte/state comparisons. Exoy has a separate
 [full-board QEMU backend](docs/board.md) that boots a supplied flash copy and
 captures original scene and driver buffers. These paths declare their hardware
 stand-ins and clock models explicitly.
+
+GLORB replay against a port recording checks reproduction of that port. The
+`glorb-audio` command runs selected receiver and FFT routines with PCM supplied
+at the driver boundary; its report declares `routine-diagnostic`. Neither
+measurement establishes whole-board or microphone-at-the-pin equivalence.
 
 See [device details](docs/devices.md) and the [measured audio workflow](docs/calibration.md).
 All commands can also be invoked as `python3 -m vfl` from a checkout.

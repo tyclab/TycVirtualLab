@@ -65,7 +65,7 @@ setting. Rendering equality applies only to the particular input, schedule,
 initialization, output buses and declared state that were compared. Running the
 original functions is not evidence that the recovered source is already equal.
 
-## Signed microphone samples and FFT on the virtual ESP32-S3
+## PCM and FFT routine measurements
 
 `tycvl device glorb-audio` measures the deployed GLORB.1.3 application (`ba2decaa…`)
 and WLED fleet builds 2611200 (`e73a39c5…`), 2611201 (`7305917c…`) and
@@ -84,6 +84,10 @@ tycvl device glorb-audio --firmware factory.bin fleet-2611200.bin fleet-2611201.
 A local QEMU with networking disabled boots an ephemeral single-partition flash.
 At application entry, GDB checks the mapped code and constants, sets up the
 reader and FFT working memory, and invokes the real receiver and FFT instructions.
+GDB sets the program counter to those routines. This is `routine-diagnostic`
+execution, with `i2s-read-pcm` input and `filtered-pcm-and-fft` output boundaries
+in the JSON report. It does not run the normal firmware control loop to obtain
+these measurements.
 The driver boundary supplies signed 16-bit PCM at 22,050 Hz. Four consecutive
 512-sample blocks retain filter history. The loud 86.13 Hz tone probes the filter
 cutoff. A softer 689.06 Hz tone exercises signed values near zero. Both inputs
@@ -99,3 +103,12 @@ four produce 2,048 in bypass. The factory and WLED ports use different FFT
 window functions, so matching the filtered samples can yield different spectra.
 The electrical PDM stream, driver decimation, application scheduling, AGC,
 acoustic sensitivity and LED output are beyond this measurement.
+
+The command takes an external QEMU executable; TycVirtualLab does not build or
+select an S3 board model. CPU-clock and SYSTIMER fixes in that executable do not
+change this routine boundary or validate its scheduling. A separate board probe
+must compare reported CPU frequency, CCOUNT rate and delay duration against the
+chip. Frequent and sparse SYSTIMER reads must agree: discarding fractional ticks
+on each read can make a polling loop report a different time from a ROM delay.
+That clock check still leaves the application's state, RMT output and PDM input
+to be compared separately.
