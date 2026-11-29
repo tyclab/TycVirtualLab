@@ -112,3 +112,35 @@ chip. Frequent and sparse SYSTIMER reads must agree: discarding fractional ticks
 on each read can make a polling loop report a different time from a ROM delay.
 That clock check still leaves the application's state, RMT output and PDM input
 to be compared separately.
+
+## External S3 RMT measurement
+
+The optional [S3 RMT model in tycExoyWled](https://github.com/tyclab/tycExoyWled/tree/main/rig/hardware/esp32s3_rmt)
+has a measured normal SDK transmit path: GPIO4, 120 pixels, interrupt refills
+through one 48-word block. Two chip captures reproduce every indexed probe
+byte, including the complete dark frame. The model's 100000 µs median launch
+period differs from the chip's 101000 µs. That scheduling remainder was not
+fitted away.
+
+A separate 12 s GLORB diagnostic runs with native Wi-Fi stop/deinit witnesses,
+preset 11, brightness 45, AudioReactive off and 16 KB cache. Both chip boots
+first differ at physical frame 3 / model frame index 2, byte offset 19:
+model 1, chip 0. Later OFF windows contain 91 and 92 complete lit frames with
+zero byte-equal frames. The corresponding model/chip median frame periods are
+23001.378/22994.375 µs and 22998.220/22998.469 µs; one late-start flag is retained.
+These close periods do not establish renderer equality or identify RMT as the
+cause of the byte differences.
+
+Startup history remains unmatched: Wi-Fi stop/deinit completes at 2407 ms in
+the model and 3000/2998 ms on chip. The diagnostic changes the earlier A2 image
+and covers only 16 KB, so it does not close the original longer, two-cache-mode
+platform comparison. WLED's watchdog timeout remains its default 0; the normal
+ADC/eFuse-dependent info path is also unvalidated. Both original bench images
+were digest-restored after the measurement. Exact probe source, executable and
+image hashes, controls and limits are in the external model's linked report.
+
+TycVirtualLab does not build or select that model, and its existing GLORB
+adapters still expose their declared routine boundaries. No electrical PDM,
+AudioReactive-to-wire, whole-board or wall-device capability follows from this
+external RMT result. The public reports continue to declare
+`execution_scope: routine-diagnostic` for `glorb-audio`.
