@@ -1,15 +1,38 @@
 import hashlib
+import json
 from pathlib import Path
 import struct
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from tests.test_firmware import esp_image
-from vfl.devices.glorb_audio import compare_to_factory, flash_image, measure
+from vfl.devices.glorb_audio import compare_to_factory, execute, flash_image, measure
 from vfl.model import LabError
 
 
 class GlorbAudioTests(unittest.TestCase):
+    def test_execute_declares_routine_boundaries_in_saved_report_and_result(self):
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base)
+            boot = root / 'boot.bin'
+            boot.write_bytes(esp_image(chip_id=9))
+            for name in ('qemu', 'gdb', 'esp32s3_rev0_rom.bin'):
+                (root / name).write_bytes(name.encode())
+            args = SimpleNamespace(out=root / 'report.json', timeout_s=1,
+                                   qemu=str(root / 'qemu'), gdb=str(root / 'gdb'),
+                                   bootloader=boot, rom_dir=root, firmware=['factory.bin'])
+            observed = dict(application='GLORB.1.3', app_sha256='a', blocks=[])
+            with patch('vfl.devices.glorb_audio.shutil.which', side_effect=lambda tool: tool), \
+                 patch('vfl.devices.glorb_audio.measure', return_value=observed):
+                result = execute(args)
+            self.assertEqual(result['execution_scope'], 'routine-diagnostic')
+            report = json.loads(args.out.read_text())
+            self.assertEqual(report['execution_scope'], 'routine-diagnostic')
+            self.assertEqual(report['input_boundary'], 'i2s-read-pcm')
+            self.assertEqual(report['output_boundary'], 'filtered-pcm-and-fft')
+
     def test_unknown_esp32s3_application_is_rejected_before_launch(self):
         with tempfile.TemporaryDirectory() as base:
             image = Path(base) / 'unknown.bin'
