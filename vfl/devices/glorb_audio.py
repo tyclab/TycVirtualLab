@@ -115,8 +115,11 @@ def execute(args):
     rom_digest = file_digest(rom_dir/'esp32s3_rev0_rom.bin')
     reports = [measure(image, boot, qemu, gdb, rom_dir, args.timeout_s) for image in args.firmware]
     require(len({r['app_sha256'] for r in reports}) == len(reports), 'the same GLORB application was supplied twice')
-    write_json(out, dict(schema='vfl.glorb-audio.v1', sample_rate=22050, samples_per_block=512,
+    write_json(out, dict(schema='vfl.glorb-audio.v1', execution_scope='routine-diagnostic',
+                         input_boundary='i2s-read-pcm', output_boundary='filtered-pcm-and-fft',
+                         sample_rate=22050, samples_per_block=512,
                          bootloader_sha256=boot_info['sha256'], qemu_sha256=file_digest(qemu),
                          gdb_sha256=file_digest(gdb), rom_sha256=rom_digest, applications=reports,
                          comparison_to_factory=compare_to_factory(reports)))
-    return dict(output=str(out), applications=[r['application'] for r in reports])
+    return dict(output=str(out), execution_scope='routine-diagnostic',
+                applications=[r['application'] for r in reports])

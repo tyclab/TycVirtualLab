@@ -63,6 +63,11 @@ raises an error instead of reading adjacent memory.
 
 ## Output stages
 
+A replay against a WLED port recording checks the lab against that port's
+output. It does not compare the port with the factory firmware. Factory presets,
+maps and palettes do not change the recording's provenance. A port-versus-factory
+claim requires independent original output with matching input and prior state.
+
 `logical` captures the renderer's raster, `mapped` captures its permutation into
 the complete configured bus, and optional `driver` captures an explicit output
 model. Factory preparation defaults to WLED 0.14 at internal brightness 255.
