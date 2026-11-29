@@ -57,6 +57,11 @@ GLORB replay against a port recording checks reproduction of that port. The
 at the driver boundary; its report declares `routine-diagnostic`. Neither
 measurement establishes whole-board or microphone-at-the-pin equivalence.
 
+A separate external ESP32-S3 RMT model now has a measured SDK transmit path and
+a [bounded GLORB wire comparison](docs/glorb-original.md#external-s3-rmt-measurement).
+The GLORB image still differs from the chip. This does not change the public
+`glorb-audio` command's PCM routine boundary or add a PDM input capability.
+
 See [device details](docs/devices.md) and the [measured audio workflow](docs/calibration.md).
 All commands can also be invoked as `python3 -m vfl` from a checkout.
 
