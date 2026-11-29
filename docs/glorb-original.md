@@ -138,6 +138,10 @@ platform comparison. WLED's watchdog timeout remains its default 0; the normal
 ADC/eFuse-dependent info path is also unvalidated. Both original bench images
 were digest-restored after the measurement. Exact probe source, executable and
 image hashes, controls and limits are in the external model's linked report.
+The known-input probe's measured flash image remains retained, but cleanup
+removed its original ELF. Application and boot binaries were recovered exactly
+from that image; the recorded ELF hash is not a retained ELF or a replacement
+build. The raw captures remain available in the private measurement archive.
 
 TycVirtualLab does not build or select that model, and its existing GLORB
 adapters still expose their declared routine boundaries. No electrical PDM,
