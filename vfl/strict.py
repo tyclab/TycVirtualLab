@@ -4,12 +4,16 @@ A side is a ``vfl.strict-frames.v1`` document: per frame its pairing key (``fram
 origin, and/or ``millis``/``now``: the clock values the renderer used), the inputs it consumed (``rng`` draws,
 ``audio`` values), the code's observed input reads where known (``reads``), and the output bytes (``rgb``).
 
-Frames are paired only by equal recorded keys. There is no offset, shift, search or fit anywhere in this module:
-a key that one side lacks or does not record exactly leaves the frame unpaired, and the verdict says why.
-Inputs are compared before bytes. Bytes produced from different inputs say nothing about the implementation,
-so an input difference yields INPUT-MISMATCH even when bytes happen to agree.
+Frames are paired only by equal recorded keys. This module has no offset, shift, search or fit: a frame whose key
+one side lacks is unpaired or unkeyed, and the report counts it. A window is an explicit rule with a stated reason;
+every frame it excludes that both sides hold is listed with its difference count.
 
-Verdicts and exit codes: EXACT 0, DIFFERENT 1, INCOMPLETE 2, INPUT-MISMATCH 3, UNINFORMATIVE 4.
+Verdict order: a pairing that is not valid (no exact renderer clock for time pairing; no common origin with
+evidence, or a counter not proven complete, for frame pairing) gives INCOMPLETE whatever the bytes say. Then
+INPUT-MISMATCH (bytes from different inputs say nothing about the implementation), DIFFERENT, INCOMPLETE (frames not
+compared, inputs not observed, inputs read that nobody recorded), UNINFORMATIVE, EXACT.
+Exit codes: EXACT 0, DIFFERENT 1, INCOMPLETE 2, INPUT-MISMATCH 3, UNINFORMATIVE 4; 5 = EXACT whose controls did not
+fail as required (an EXACT without working controls is not evidence).
 """
 
 from __future__ import annotations
@@ -22,10 +26,12 @@ from .model import LabError, choice, integer, mapping, require
 
 SCHEMA = "vfl.strict-frames.v1"
 VERDICT_EXIT = {"EXACT": 0, "DIFFERENT": 1, "INCOMPLETE": 2, "INPUT-MISMATCH": 3, "UNINFORMATIVE": 4}
+CONTROLS_NOT_FAILED_EXIT = 5
 TIME_SOURCES = {"injected", "telemetry", "recorder", "none"}
 KINDS = {"oracle", "port-host", "chip", "emulator", "prediction"}
 INPUTS = ("millis", "now", "rng", "audio")
 READ_KIND = {"millis": "clock", "now": "clock", "rng": "rng", "audio": "audio"}
+WRONG_INPUTS = {"clock", "rng", "audio", "history"}
 ORDERS = {"RGB", "GRB", "BGR", "RBG", "GBR", "BRG"}
 
 
@@ -37,13 +43,22 @@ def _hex(value, name):
         raise LabError(f"{name} must be hex bytes") from exc
 
 
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
 def validate(doc):
-    """Check one side and return it. Keys must be unique and strictly increasing in file order."""
+    """Check one side and return it. Frame counters must strictly increase in file order; an origin needs evidence."""
     mapping(doc, "strict frames")
     require(doc.get("schema") == SCHEMA, f"schema must be {SCHEMA}")
     source = mapping(doc.get("source"), "source")
     choice(source.get("kind"), KINDS, f"source.kind must be one of {sorted(KINDS)}")
-    require(isinstance(source.get("label"), str) and source["label"], "source.label required")
+    require(_text(source.get("label")), "source.label required")
+    if "wrong_input" in source:
+        w = mapping(source["wrong_input"], "source.wrong_input")
+        choice(w.get("input"), WRONG_INPUTS, f"source.wrong_input.input must be one of {sorted(WRONG_INPUTS)}")
+        require(_text(w.get("change")), "source.wrong_input.change must describe the wrong input")
+        choice(w.get("replaces"), {"left", "right"}, "source.wrong_input.replaces must be left or right")
     leds = integer(doc.get("leds"), "leds", 1, 65536)
     choice(doc.get("order"), ORDERS, "order must name a colour order")
     time = mapping(doc.get("time"), "time")
@@ -53,8 +68,9 @@ def validate(doc):
             "only injected or telemetry time can be exact; a recorder clock is not the renderer's clock")
     frames_meta = mapping(doc.get("frame_counter", {"origin": None}), "frame_counter")
     if frames_meta.get("origin") is not None:
-        require(isinstance(frames_meta["origin"], str) and frames_meta["origin"], "frame_counter.origin must be text")
+        require(_text(frames_meta["origin"]), "frame_counter.origin must be text")
         require(type(frames_meta.get("complete")) is bool, "frame_counter.complete must be a boolean")
+        require(_text(frames_meta.get("evidence")), "frame_counter.evidence must say why the origin holds")
     declared = doc.get("inputs", [])
     require(isinstance(declared, list) and all(x in INPUTS for x in declared) and len(set(declared)) == len(declared),
             f"inputs must list distinct names from {INPUTS}")
@@ -67,6 +83,8 @@ def validate(doc):
         require(len(rgb) == 3 * leds, f"frame {i} rgb must hold {leds} LEDs")
         if "frame" in f:
             integer(f["frame"], f"frame {i} counter", -(2**31), 2**63 - 1)
+            require(previous is None or f["frame"] > previous, "frame counters must strictly increase")
+            previous = f["frame"]
         for key in ("millis", "now"):
             if key in f:
                 integer(f[key], f"frame {i} {key}", 0, 2**64 - 1)
@@ -81,116 +99,156 @@ def validate(doc):
             for kind, n in reads.items():
                 choice(kind, {"clock", "rng", "audio"}, f"frame {i} reads kind")
                 integer(n, f"frame {i} reads.{kind}", 0)
-        key = (f.get("frame"), f.get("millis"), f.get("now"))
-        if previous is not None and f.get("frame") is not None and previous[0] is not None:
-            require(f["frame"] > previous[0], "frame counters must strictly increase")
-        previous = key
     return doc
+
+
+def window_rule(window):
+    """A window is ``{"first": int, "last": int, "reason": text}``: inclusive, on the frame counter (frame pairing)
+    or on millis (time pairing). A window without a reason is refused."""
+    if window is None:
+        return None
+    mapping(window, "window")
+    first = integer(window.get("first"), "window.first", -(2**31), 2**63 - 1)
+    last = integer(window.get("last"), "window.last", -(2**31), 2**63 - 1)
+    require(first <= last, "window.first must not exceed window.last")
+    require(_text(window.get("reason")), "a window needs a stated reason (the rule and its evidence)")
+    return dict(first=first, last=last, reason=window["reason"].strip())
 
 
 def _key(frame, pairing):
     if pairing == "frame":
         return frame.get("frame")
-    if "millis" not in frame and "now" not in frame:
-        return None
-    return (frame.get("millis"), frame.get("now"))
+    if "millis" in frame and "now" in frame:
+        return (frame["millis"], frame["now"])
+    return None
 
 
-def _lit(rgb):
-    return any(rgb)
+def _position(frame, pairing):
+    """Where a frame lies for the window: its counter, or its millis (else now) under time pairing."""
+    if pairing == "frame":
+        return frame.get("frame")
+    return frame.get("millis", frame.get("now"))
+
+
+def _label(frame, key):
+    return frame.get("frame", list(key) if isinstance(key, tuple) else key)
+
+
+def _byte_diffs(x, y, order, label):
+    return [dict(frame=label, led=j // 3, channel=order[j % 3], left=p, right=q)
+            for j, (p, q) in enumerate(zip(x, y)) if p != q]
+
+
+def _pairing_problems(left, right, pairing):
+    problems = []
+    if pairing == "time":
+        for side, doc in (("left", left), ("right", right)):
+            if not doc["time"]["exact"]:
+                problems.append(f"{side} has no exact renderer time ({doc['time']['source']}): time pairing impossible")
+    else:
+        origins = [doc.get("frame_counter", {}).get("origin") for doc in (left, right)]
+        if origins[0] is None or origins[1] is None or origins[0] != origins[1]:
+            problems.append(f"frame counters have no common declared origin: {origins[0]!r} vs {origins[1]!r}")
+        for side, doc in (("left", left), ("right", right)):
+            fc = doc.get("frame_counter", {})
+            if fc.get("origin") is not None and not fc.get("complete"):
+                problems.append(f"{side} frame counter is not proven complete (frames may be missing or misnumbered)")
+    return problems
+
+
+def _tables(doc, side, pairing, rule):
+    inside, outside, unkeyed = {}, {}, []
+    for f in doc["frames"]:
+        k = _key(f, pairing)
+        pos = _position(f, pairing)
+        if rule is not None and pos is not None and not rule["first"] <= pos <= rule["last"]:
+            if k is not None:
+                require(k not in outside, f"{side} repeats pairing key {k}")
+                outside[k] = f
+            continue
+        if k is None:
+            unkeyed.append(f.get("frame", pos))  # no pairing key: counted, never silently dropped
+            continue
+        require(k not in inside, f"{side} repeats pairing key {k}")
+        inside[k] = f
+    return inside, outside, unkeyed
 
 
 def compare(left, right, *, pairing="time", window=None, max_listed=None):
-    """Compare two validated sides. ``window`` = (first, last) inclusive on the pairing key's frame counter
-    (frame pairing) or on ``millis`` (time pairing); frames outside it are ignored on both sides."""
+    """Compare two validated sides. See the module text for the rules and the verdict order."""
     validate(left)
     validate(right)
     choice(pairing, {"time", "frame"}, "pairing must be time or frame")
     require(left["leds"] == right["leds"], "the sides hold different LED counts")
     require(left["order"] == right["order"], "the sides use different colour orders; convert one side explicitly")
-    reasons = []
-    if pairing == "time":
-        for side, doc in (("left", left), ("right", right)):
-            if not doc["time"]["exact"]:
-                reasons.append(f"{side} has no exact renderer time ({doc['time']['source']}): time pairing impossible")
-    else:
-        origins = [doc.get("frame_counter", {}).get("origin") for doc in (left, right)]
-        if origins[0] is None or origins[1] is None or origins[0] != origins[1]:
-            reasons.append(f"frame counters have no common declared origin: {origins[0]!r} vs {origins[1]!r}")
-        for side, doc in (("left", left), ("right", right)):
-            fc = doc.get("frame_counter", {})
-            if fc.get("origin") is not None and not fc.get("complete"):
-                reasons.append(f"{side} frame counter is not proven complete (frames may be missing)")
-
-    def inside(frame):
-        if window is None:
-            return True
-        value = frame.get("frame") if pairing == "frame" else frame.get("millis")
-        return value is not None and window[0] <= value <= window[1]
-
-    sides = {}
-    for side, doc in (("left", left), ("right", right)):
-        table = {}
-        for f in doc["frames"]:
-            if not inside(f):
-                continue
-            k = _key(f, pairing)
-            if k is None:
-                continue
-            require(k not in table, f"{side} repeats pairing key {k}")
-            table[k] = f
-        sides[side] = table
-    lkeys, rkeys = set(sides["left"]), set(sides["right"])
-    paired = sorted(lkeys & rkeys, key=lambda k: (k is None, k))
-    unpaired = {"left": len(lkeys - rkeys), "right": len(rkeys - lkeys)}
-    if unpaired["left"] or unpaired["right"]:
-        reasons.append(f"unpaired frames inside the window: left {unpaired['left']}, right {unpaired['right']}")
-    if not paired:
-        reasons.append("no frame pairs")
-
+    rule = window_rule(window)
     order = left["order"]
-    declared = {side: set(doc.get("inputs", [])) for side, doc in (("left", left), ("right", right))}
-    input_mismatches, unobserved, diffs = [], {}, []
-    per_frame = []
-    lit_left, lit_right = set(), set()
+    structural = _pairing_problems(left, right, pairing)
+    li, lo, lu = _tables(left, "left", pairing, rule)
+    ri, ro, ru = _tables(right, "right", pairing, rule)
+    coverage = []
+    for side, unk in (("left", lu), ("right", ru)):
+        if unk:
+            coverage.append(f"{side} has {len(unk)} frame(s) without a pairing key inside the window "
+                            f"(e.g. an ambiguous clock): {unk[:10]}")
+    paired = sorted(set(li) & set(ri))
+    unpaired = {"left": len(set(li) - set(ri)), "right": len(set(ri) - set(li))}
+    if unpaired["left"] or unpaired["right"]:
+        coverage.append(f"unpaired frames inside the window: left {unpaired['left']}, right {unpaired['right']}")
+    if not paired:
+        coverage.append("no frame pairs")
+
+    declared = {"left": set(left.get("inputs", [])), "right": set(right.get("inputs", []))}
+    input_mismatches, unobserved, unrecorded_reads, diffs, per_frame = [], {}, {}, [], []
+    lit = {"left": set(), "right": set()}
     for k in paired:
-        a, b = sides["left"][k], sides["right"][k]
-        label = a.get("frame", k)
+        a, b = li[k], ri[k]
+        label = _label(a, k)
         for name in INPUTS:
             if name in ("millis", "now") and pairing == "time":
                 continue  # part of the key: equal by construction
             ina, inb = name in declared["left"], name in declared["right"]
+            kind = READ_KIND[name]
+            known = [f["reads"][kind] for f in (a, b) if kind in f.get("reads", {})]
             if ina and inb:
                 if a[name] != b[name]:
                     input_mismatches.append(dict(frame=label, input=name, left=a[name], right=b[name]))
             elif ina or inb:
-                # One side does not record this input. Acceptable only when the side that observes the code's reads
-                # shows that this frame's code read none of that kind.
-                kind = READ_KIND[name]
-                zero = any(doc_frame.get("reads", {}).get(kind) == 0 for doc_frame in (a, b) if "reads" in doc_frame)
-                if not zero:
+                # Recorded on one side only: acceptable only if a side shows the reads and every side that shows
+                # them shows none in this frame.
+                if not (known and all(n == 0 for n in known)):
                     unobserved[name] = unobserved.get(name, 0) + 1
+            elif any(n > 0 for n in known):
+                unrecorded_reads[name] = unrecorded_reads.get(name, 0) + 1
         x, y = bytes.fromhex(a["rgb"]), bytes.fromhex(b["rgb"])
-        if _lit(x):
-            lit_left.add(x)
-        if _lit(y):
-            lit_right.add(y)
-        n = 0
-        for j, (p, q) in enumerate(zip(x, y)):
-            if p != q:
-                n += 1
-                diffs.append(dict(frame=label, led=j // 3, channel=order[j % 3], left=p, right=q))
-        if n:
-            per_frame.append(dict(frame=label, bytes=n, leds=len({d["led"] for d in diffs[-n:]})))
+        if any(x):
+            lit["left"].add(x)
+        if any(y):
+            lit["right"].add(y)
+        frame_diffs = _byte_diffs(x, y, order, label)
+        if frame_diffs:
+            diffs.extend(frame_diffs)
+            per_frame.append(dict(frame=label, bytes=len(frame_diffs), leds=len({d["led"] for d in frame_diffs})))
     for name, n in sorted(unobserved.items()):
-        reasons.append(f"input {name} recorded on one side only and not shown unread in {n} frame(s)")
-    informative = len(lit_left) >= 2 and len(lit_right) >= 2
+        coverage.append(f"input {name} recorded on one side only and not shown unread in {n} frame(s)")
+    for name, n in sorted(unrecorded_reads.items()):
+        coverage.append(f"input {name} read by the code in {n} frame(s) but recorded by neither side")
+    informative = len(lit["left"]) >= 2 and len(lit["right"]) >= 2
 
-    if input_mismatches:
+    excluded = []
+    for k in sorted(set(lo) & set(ro)):
+        a, b = lo[k], ro[k]
+        n = len(_byte_diffs(bytes.fromhex(a["rgb"]), bytes.fromhex(b["rgb"]), order, None))
+        excluded.append(dict(frame=_label(a, k), differing_bytes=n))
+    excluded_one_side = {"left": len(set(lo) - set(ro)), "right": len(set(ro) - set(lo))}
+
+    if structural:
+        verdict = "INCOMPLETE"
+    elif input_mismatches:
         verdict = "INPUT-MISMATCH"
     elif diffs:
         verdict = "DIFFERENT"
-    elif reasons:
+    elif coverage:
         verdict = "INCOMPLETE"
     elif not informative:
         verdict = "UNINFORMATIVE"
@@ -199,18 +257,20 @@ def compare(left, right, *, pairing="time", window=None, max_listed=None):
     listed = diffs if max_listed is None else diffs[:max_listed]
     return dict(
         schema="vfl.strict-comparison.v1", verdict=verdict, exit=VERDICT_EXIT[verdict], pairing=pairing,
-        window=list(window) if window else None,
+        window=rule,
         left=dict(source=left["source"], time=left["time"], frame_counter=left.get("frame_counter"),
                   sha256=side_digest(left)),
         right=dict(source=right["source"], time=right["time"], frame_counter=right.get("frame_counter"),
                    sha256=side_digest(right)),
-        pairs=len(paired), unpaired=unpaired, incomplete_reasons=reasons,
+        pairs=len(paired), unpaired=unpaired, unkeyed={"left": len(lu), "right": len(ru)},
+        pairing_problems=structural, incomplete_reasons=structural + coverage,
         unrecorded_inputs=[name for name in INPUTS if name not in declared["left"] and name not in declared["right"]
                            and not (pairing == "time" and name in ("millis", "now"))],
         input_mismatches=input_mismatches,
-        differing_frames=len(per_frame), differing_bytes=len(diffs),
-        equal_frames=len(paired) - len(per_frame),
-        distinct_lit_frames={"left": len(lit_left), "right": len(lit_right)}, informative=informative,
+        differing_frames=len(per_frame), differing_bytes=len(diffs), equal_frames=len(paired) - len(per_frame),
+        excluded_by_window=excluded, excluded_by_window_one_side=excluded_one_side,
+        excluded_differing_frames=sum(1 for e in excluded if e["differing_bytes"]),
+        distinct_lit_frames={"left": len(lit["left"]), "right": len(lit["right"])}, informative=informative,
         per_frame=per_frame, differences=listed, differences_listed=len(listed),
         rule="pairs by equal recorded keys only; no offset, shift or fit; every differing byte is listed")
 
@@ -219,86 +279,97 @@ def side_digest(doc):
     return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _middle_pair(left, right, pairing):
-    lk = {_key(f, pairing) for f in left["frames"]}
-    keys = [_key(f, pairing) for f in right["frames"] if _key(f, pairing) in lk and _key(f, pairing) is not None]
-    require(keys, "controls need at least one frame pair")
-    return keys[len(keys) // 2]
+# ---------------------------------------------------------------- controls
+
+def planted_fault(left, right, pairing, window=None):
+    """A copy of ``right`` with bit 0 flipped in one byte that is equal on both sides in a paired frame (searching
+    from the middle pair outwards), so the expected result is exactly one more difference at a known place.
+    Returns (None, None) when no paired frame has an equal byte."""
+    rule = window_rule(window)
+    li, _, _ = _tables(left, "left", pairing, rule)
+    ri, _, _ = _tables(right, "right", pairing, rule)
+    keys = sorted(set(li) & set(ri))
+    if not keys:
+        return None, None
+    mid = len(keys) // 2
+    for k in keys[mid:] + keys[:mid]:
+        x, y = bytes.fromhex(li[k]["rgb"]), bytes.fromhex(ri[k]["rgb"])
+        j = next((i for i, (p, q) in enumerate(zip(x, y)) if p == q), None)
+        if j is None:
+            continue
+        doc = copy.deepcopy(right)
+        frame = next(f for f in doc["frames"] if _key(f, pairing) == k)
+        data = bytearray(y)
+        data[j] ^= 1
+        frame["rgb"] = data.hex()
+        doc["source"] = dict(doc["source"], label=doc["source"]["label"] + " + planted fault")
+        return doc, dict(frame=_label(frame, k), led=j // 3, channel=doc["order"][j % 3])
+    return None, None
 
 
-def planted_fault(right, key, pairing):
-    """A copy of ``right`` with bit 0 of one byte flipped: the first nonzero byte of the keyed frame, else byte 0."""
-    doc = copy.deepcopy(right)
-    frame = next(f for f in doc["frames"] if _key(f, pairing) == key)
-    data = bytearray.fromhex(frame["rgb"])
-    j = next((i for i, v in enumerate(data) if v), 0)
-    data[j] ^= 1
-    frame["rgb"] = data.hex()
-    doc["source"] = dict(doc["source"], label=doc["source"]["label"] + " + planted fault")
-    return doc, dict(frame=frame.get("frame", key), led=j // 3, channel=doc["order"][j % 3])
-
-
-def wrong_input(right, key, pairing):
-    """A copy of ``right`` whose recorded input differs at one frame.
-
-    Preference: an input both sides could compare (rng, audio, or millis/now under frame pairing); otherwise the
-    pairing key itself moves by one (time +1 ms, or the next frame counter), which is the wrong time/history input.
-    """
-    doc = copy.deepcopy(right)
-    frame = next(f for f in doc["frames"] if _key(f, pairing) == key)
-    for name in ("audio", "rng") + (("millis", "now") if pairing == "frame" else ()):
-        if name in doc.get("inputs", []):
-            if name in ("millis", "now"):
-                frame[name] += 1
-            elif frame[name]:
-                frame[name] = [frame[name][0] + 1] + frame[name][1:]
-            else:
-                frame[name] = [1]
-            doc["source"] = dict(doc["source"], label=doc["source"]["label"] + f" + wrong {name}")
-            return doc, dict(frame=frame.get("frame", key), input=name, kind="input")
-    if pairing == "frame":
-        for f in doc["frames"]:
-            f["frame"] += 1
-        doc["source"] = dict(doc["source"], label=doc["source"]["label"] + " + history one frame later")
-        return doc, dict(kind="key", change="every frame counter +1")
-    for f in doc["frames"]:
-        for name in ("millis", "now"):
-            if name in f:
-                f[name] += 1
-    doc["source"] = dict(doc["source"], label=doc["source"]["label"] + " + clock one ms later")
-    return doc, dict(kind="key", change="every millis/now +1")
-
-
-def _worse(base, other):
-    """True when ``other`` fails and shows more than ``base`` did: the control changed the outcome."""
-    if other["verdict"] == "EXACT":
+def planted_ok(base, planted, where):
+    """The planted fault failed as required: exactly one more differing byte than the baseline, at that place."""
+    if planted is None or where is None:
         return False
-    if base["verdict"] == "EXACT":
-        return True
-    return (len(other["input_mismatches"]) > len(base["input_mismatches"])
-            or other["differing_bytes"] > base["differing_bytes"]
-            or sum(other["unpaired"].values()) > sum(base["unpaired"].values()))
-
-
-def controls(left, right, *, pairing="time", window=None):
-    """Baseline plus the two controls that must fail. Returns the report; ``ok`` is false when a control passes."""
-    base = compare(left, right, pairing=pairing, window=window)
-    key = _middle_pair(left, right, pairing)
-    faulty, where = planted_fault(right, key, pairing)
-    planted = compare(left, faulty, pairing=pairing, window=window)
     hit = any(d["frame"] == where["frame"] and d["led"] == where["led"] and d["channel"] == where["channel"]
               for d in planted["differences"])
-    planted_ok = hit and _worse(base, planted) and planted["differing_bytes"] == base["differing_bytes"] + (
-        0 if any(d["frame"] == where["frame"] and d["led"] == where["led"] and d["channel"] == where["channel"]
-                 for d in base["differences"]) else 1)
-    wrong, change = wrong_input(right, key, pairing)
-    wrong_result = compare(left, wrong, pairing=pairing, window=window)
-    wrong_ok = _worse(base, wrong_result)
-    planted["differences"] = [d for d in planted["differences"] if d["frame"] == where["frame"]][:5]
+    return hit and planted["verdict"] != "EXACT" and planted["differing_bytes"] == base["differing_bytes"] + 1
+
+
+def _worse_on_pairs(base, other):
+    """``other`` shows more input mismatches or more differing bytes among paired frames than the baseline.
+    Unpaired or excluded frames do not count: a control must change compared output, not coverage."""
+    return other["verdict"] != "EXACT" and (len(other["input_mismatches"]) > len(base["input_mismatches"])
+                                            or other["differing_bytes"] > base["differing_bytes"])
+
+
+def rerender_control(left, right, wrong, *, pairing, window=None):
+    """Compare with one side replaced by the same renderer run on a declared wrong input (``source.wrong_input``).
+    The control fails as required when compared output changes; ``dependence`` counts the paired frames whose bytes
+    the wrong input changed against that side's own correct run."""
+    validate(wrong)
+    w = wrong["source"].get("wrong_input")
+    require(w is not None, "a re-rendered side must declare source.wrong_input")
+    original = right if w["replaces"] == "right" else left
+    require(wrong["source"].get("backend") == original["source"].get("backend"),
+            "the re-rendered side must come from the same renderer as the side it replaces")
+    base = compare(left, right, pairing=pairing, window=window)
+    other = compare(left, wrong, pairing=pairing, window=window) if w["replaces"] == "right" else \
+        compare(wrong, right, pairing=pairing, window=window)
+    rule = window_rule(window)
+    oi, _, _ = _tables(original, "original", pairing, rule)
+    wi, _, _ = _tables(wrong, "wrong", pairing, rule)
+    changed = sum(1 for k in set(oi) & set(wi) if oi[k]["rgb"] != wi[k]["rgb"])
+    return dict(wrong_input=w, result=_summary(other), dependence_changed_frames=changed,
+                compared_frames=len(set(oi) & set(wi)), failed_as_required=_worse_on_pairs(base, other))
+
+
+def controls(left, right, *, pairing="time", window=None, rerenders=()):
+    """Baseline, the planted fault and the re-rendered wrong-input controls. ``ok`` needs the planted fault to fail
+    as required and at least one re-rendered wrong input to change compared output."""
+    base = compare(left, right, pairing=pairing, window=window)
+    faulty, where = planted_fault(left, right, pairing, window)
+    planted = compare(left, faulty, pairing=pairing, window=window) if faulty is not None else None
+    p_ok = planted_ok(base, planted, where)
+    wrong = [rerender_control(left, right, w, pairing=pairing, window=window) for w in rerenders]
+    w_ok = any(r["failed_as_required"] for r in wrong)
+    if planted is not None:
+        planted["differences"] = [d for d in planted["differences"] if d["frame"] == where["frame"]][:5]
     return dict(schema="vfl.strict-controls.v1", baseline=_summary(base),
-                planted_fault=dict(where=where, result=_summary(planted), failed_as_required=planted_ok),
-                wrong_input=dict(change=change, result=_summary(wrong_result), failed_as_required=wrong_ok),
-                ok=bool(planted_ok and wrong_ok))
+                planted_fault=dict(where=where, result=_summary(planted) if planted else None,
+                                   failed_as_required=p_ok,
+                                   status="run" if planted is not None else "not applicable: no equal byte in a pair"),
+                wrong_input=dict(status="run" if wrong else "not run: no re-rendered side supplied", runs=wrong,
+                                 failed_as_required=w_ok),
+                independent_of=[r["wrong_input"]["input"] for r in wrong if r["dependence_changed_frames"] == 0],
+                ok=bool(p_ok and w_ok))
+
+
+def exit_code(result, controls_report=None):
+    """The verdict's exit code; an EXACT whose controls did not both fail as required exits 5."""
+    if controls_report is not None and result["verdict"] == "EXACT" and not controls_report["ok"]:
+        return CONTROLS_NOT_FAILED_EXIT
+    return result["exit"]
 
 
 def _summary(result):
@@ -311,11 +382,22 @@ def _summary(result):
 
 
 def lines(result, limit=40):
-    """Human-readable lines: verdict, counts, reasons, then differences (frame, LED, channel, left, right)."""
+    """Human-readable lines: verdict, counts, window and exclusions, reasons, unrecorded inputs, differences."""
     out = [f"verdict {result['verdict']}  pairs {result['pairs']}  equal frames {result['equal_frames']}  "
            f"differing frames {result['differing_frames']}  differing bytes {result['differing_bytes']}  "
-           f"unpaired L/R {result['unpaired']['left']}/{result['unpaired']['right']}  pairing {result['pairing']}"]
+           f"unpaired L/R {result['unpaired']['left']}/{result['unpaired']['right']}  "
+           f"unkeyed L/R {result['unkeyed']['left']}/{result['unkeyed']['right']}  pairing {result['pairing']}"]
+    if result["window"]:
+        w, ex = result["window"], result["excluded_by_window"]
+        out.append(f"window {w['first']}..{w['last']} because: {w['reason']}")
+        out.append(f"excluded by the window: {len(ex)} frame(s) on both sides, {result['excluded_differing_frames']} "
+                   f"of them differ; one side only L/R {result['excluded_by_window_one_side']['left']}/"
+                   f"{result['excluded_by_window_one_side']['right']}")
+        out += [f"excluded frame {e['frame']}: {e['differing_bytes']} differing bytes" for e in ex[:limit]
+                if e["differing_bytes"]]
     out += [f"incomplete: {r}" for r in result["incomplete_reasons"]]
+    if result["unrecorded_inputs"]:
+        out.append("inputs recorded by neither side: " + ", ".join(result["unrecorded_inputs"]))
     out += [f"input mismatch: frame {m['frame']} {m['input']} left {m['left']} right {m['right']}"
             for m in result["input_mismatches"][:limit]]
     for d in result["differences"][:limit]:

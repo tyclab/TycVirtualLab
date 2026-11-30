@@ -15,7 +15,13 @@ from pathlib import Path
 from .model import LabError, load_json, require, validate_capture
 from .strict import SCHEMA, validate
 
-ORDER_INDEX = {"R": 0, "G": 1, "B": 2}
+# Tap v3 recorder (tap-fw/README.md, pdm-tap src/main.cpp) and WS2812 timing
+TAP_DMA_BUFFER_US = 4000      # one I2S DMA buffer of the 8 MHz sampler; a WSF2 time is the end of such a buffer
+WS2812_LED_US = 30            # 24 bits x 1.25 us: one LED's share of a frame on the wire
+START_MATCH_SLACK_US = 600    # frame-start ISR latency plus the trailing 50 us low, on top of transmission + buffer
+START_EARLY_US = 200          # a buffer may end up to this much before the nominal transmission end (sampler phase)
+QUIET_BEFORE_MS = 500.0       # default: longer than any lamp frame interval (16-26 ms), shorter than a boot (> 700 ms)
+BOOT_GAP_MS = 500.0           # default: a claimed boot frame must be followed by at least this much silence
 
 
 def reorder(data, src, dst):
@@ -58,16 +64,24 @@ def _fade_video(px, amount):
 
 
 def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=None, origin="harness-start",
-                 origin_evidence=None):
+                 origin_evidence="the harness renders frame index i as renderer call i", keys_from_trace=None,
+                 frame_offset=0, wrong_input=None):
     """A completed TycVirtualLab ``vfl.capture.v1`` (original code in Ghidra/QEMU, or a host build).
 
-    The harness supplied each frame's time, so millis/now are exact and injected (``time_us // 1000``, the value
-    the profile's scheduler boundary writes). Read logs become ``reads``; supplied trace values become ``audio``.
+    The harness supplied each frame's time, so millis/now are injected inputs (``time_us // 1000``, the value the
+    profile's scheduler boundary writes). RNG and ADC read logs become ``reads``; clock reads are not claimed, because
+    the millis() hook does not see the effect's loads of strip.now. Supplied trace values become ``audio``.
+
+    A re-rendered wrong-input side: ``wrong_input`` = {"input", "change", "replaces"} names what was changed;
+    ``keys_from_trace`` takes millis/now from the correct trace instead of the capture, and ``frame_offset`` labels
+    harness frame i as i - offset (a wrong history of ``offset`` extra calls), so each frame pairs with the frame it
+    should have been.
     """
     validate_capture(capture)
     m = capture["manifest"]
     spec = next((b for b in capture["buses"] if b["id"] == bus), None)
     require(spec is not None, f"capture has no bus {bus}")
+    require(type(frame_offset) is int and frame_offset >= 0, "frame_offset must be >= 0")
     src_order = spec["order"]
     dst = order or src_order
     logs = {k: m["capabilities"][k + "_log"] for k in ("clock", "rng", "adc")}
@@ -78,37 +92,50 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
             per[e["kind"]] = per.get(e["kind"], []) + [e["value"]]
     if trace is not None:
         require(len(trace["frames"]) == len(capture["frames"]), "trace and capture frame counts differ")
+    if keys_from_trace is not None:
+        require(len(keys_from_trace["frames"]) >= len(capture["frames"]) - frame_offset,
+                "the key trace is shorter than the capture")
     frames = []
     for f in capture["frames"]:
+        index = f["index"]
+        if index < frame_offset:
+            continue
         data = bytes.fromhex(f["buses"][bus])
         require(len(data) == 3 * spec["pixels"], "bus length is not RGB")
         data = reorder(data, src_order, dst)
         if stage:
             data = outstage(data, stage)
-        t = f["time_us"]
-        row = dict(frame=f["index"], millis=t // 1000, now=t // 1000, rgb=data.hex())
-        r = reads.get(f["index"], {})
-        row["reads"] = {name: len(r.get(log, [])) for name, log in (("clock", "clock"), ("rng", "rng"), ("audio", "adc"))
-                        if logs[log]}
+        label_index = index - frame_offset
+        t = keys_from_trace["frames"][label_index]["time_us"] if keys_from_trace is not None else f["time_us"]
+        row = dict(frame=label_index, millis=t // 1000, now=t // 1000, rgb=data.hex())
+        r = reads.get(index, {})
+        row_reads = {name: len(r.get(log, [])) for name, log in (("rng", "rng"), ("audio", "adc")) if logs[log]}
+        if row_reads:
+            row["reads"] = row_reads
+        if logs["clock"]:
+            row["millis_calls"] = len(r.get("clock", []))
         if logs["rng"]:
             row["rng"] = r.get("rng", [])
         if trace is not None:
-            row["audio"] = list(trace["frames"][f["index"]]["values"])
+            row["audio"] = list(trace["frames"][index]["values"])
         frames.append(row)
-    inputs = (["rng"] if logs["rng"] else []) + (["audio"] if trace is not None else [])
+    inputs = ["millis", "now"] + (["rng"] if logs["rng"] else []) + (["audio"] if trace is not None else [])
     transforms = []
     if dst != src_order:
         transforms.append(f"order {src_order}->{dst}")
     if stage:
         transforms.append(f"output stage {stage} (model, not part of the executed code)")
-    doc = dict(schema=SCHEMA, leds=spec["pixels"], order=dst, inputs=inputs,
-               source=dict(kind=kind, label=label, execution_kind=m["execution_kind"], backend=m["backend"],
-                           input_sha256=m.get("input_sha256"), bus=bus, transforms=transforms,
-                           limitations=m.get("limitations", [])[:8]),
+    source = dict(kind=kind, label=label, execution_kind=m["execution_kind"], backend=m["backend"],
+                  input_sha256=m.get("input_sha256"), bus=bus, transforms=transforms,
+                  limitations=m.get("limitations", [])[:8])
+    if wrong_input is not None:
+        source["wrong_input"] = dict(wrong_input, frame_offset=frame_offset,
+                                     keys="correct trace" if keys_from_trace is not None else "capture")
+    doc = dict(schema=SCHEMA, leds=spec["pixels"], order=dst, inputs=inputs, source=source,
                time=dict(source="injected", exact=True, units="ms = time_us // 1000 written by the scheduler boundary"),
                frame_counter=dict(origin=origin, complete=True,
                                   note="frame index = renderer call number from the harness start",
-                                  evidence=origin_evidence or "the harness renders frame index i as renderer call i"),
+                                  evidence=origin_evidence),
                frames=frames)
     return validate(doc)
 
@@ -162,19 +189,26 @@ def parse_tap_stream(buf):
     return frames, fchk, sync, starts, bad
 
 
-def from_tap_stream(buf, *, leds, label, order="GRB", channel=0, quiet_before_ms=500.0, image_sha256=None,
-                    settings=None, frame_us=30, origin="first frame on the wire after the device reset",
-                    origin_evidence=None, first_effect_frame=0):
+def from_tap_stream(buf, *, leds, label, order="GRB", channel=0, quiet_before_ms=QUIET_BEFORE_MS, image_sha256=None,
+                    settings=None, led_us=WS2812_LED_US, origin="first frame on the wire after the device reset",
+                    origin_evidence=None, first_effect_frame=0, boot_gap_ms=BOOT_GAP_MS):
     """A live tap recording that starts before the device's reset.
 
-    Frame counter: 0 is the first frame on the wire after the reset, which must follow at least
-    ``quiet_before_ms`` of recording without any frame. Frames are numbered on the recorder's frame-start detector
-    (an edge detector independent of byte decoding), so a frame whose bytes were lost keeps its number and so do
-    all later frames; that frame simply has no row. Frames after the last flushed start batch continue on their
-    FCHK sequence numbers. The counter is ``complete`` (every number right) only when the origin is proven, every
-    verified frame pairs with one start, and the tail's FCHK numbers are contiguous. Rows exist only for frames whose bytes
-    passed their FCHK CRC-32; the others appear as missing numbers. Long intervals (boot stalls) are reported, not
-    used. Time is the recorder's clock, kept as ``recorder_us`` for reference and never used as a pairing key.
+    Wire frames are numbered on the recorder's frame-start detector (an edge detector independent of byte decoding):
+    wire frame 0 is the first start, which must follow ``quiet_before_ms`` of recording without any frame. A frame
+    whose bytes were lost keeps its number and has no row. Frames after the last flushed start batch continue on
+    their FCHK numbers. Each row keeps ``wire_frame`` and the precise ``start_us`` of its start (recorder event
+    clock); the pairing key ``frame`` is ``wire_frame - first_effect_frame``.
+
+    ``first_effect_frame`` N > 0 claims that wire frames 0..N-1 are boot frames before the origin. It needs
+    evidence, and the recording must show it: those frames verified and black, then at least ``boot_gap_ms`` before
+    wire frame N. Otherwise the import is refused.
+
+    The counter is ``complete`` only when every number is proven right and every frame accounted for: the origin
+    quiet holds, start 0 carries verified bytes, fchk_n - wire_frame is the same for every row, the first row holds
+    the recorder's first FCHK number, and there is no FCHK gap, rejected frame, MSQ1 CRC failure, start without
+    verified bytes, or verified frame without a start (a tail gap is one of these). Time is the recorder's clock,
+    never a pairing key.
     """
     import bisect
     frames, fchk, sync, starts, bad = parse_tap_stream(buf)
@@ -200,10 +234,9 @@ def from_tap_stream(buf, *, leds, label, order="GRB", channel=0, quiet_before_ms
         return lo[1] + (t - lo[0])
     st = sorted(s["ev_ns"] / 1000 for s in starts if s["ch"] == channel)
     require(st, "no frame-start records")
-    tx_us = leds * frame_us  # one frame on the wire: leds x 24 bits x 1.25 us
-    lag_lo, lag_hi = tx_us - 200, tx_us + 4000 + 600  # the WSF2 time is the end of the 4 ms DMA buffer
-    numbered, unmatched, tail = [], 0, []
-    used = set()
+    tx_us = leds * led_us
+    lag_lo, lag_hi = tx_us - START_EARLY_US, tx_us + TAP_DMA_BUFFER_US + START_MATCH_SLACK_US
+    numbered, unmatched, tail, used = [], 0, [], set()
     for g in good:
         e = ev_of(g["t_us"])
         j = bisect.bisect_right(st, e) - 1
@@ -211,32 +244,55 @@ def from_tap_stream(buf, *, leds, label, order="GRB", channel=0, quiet_before_ms
             tail.append(g)
         elif j >= 0 and lag_lo <= e - st[j] <= lag_hi and j not in used:
             used.add(j)
-            numbered.append((j, g))
+            numbered.append((j, g, st[j]))
         else:
             unmatched += 1
+    tail_gaps = 0
     if tail:
         require(numbered, "no verified frame pairs with a frame start")
-        j_last, g_last = numbered[-1]
+        j_last, g_last, _ = numbered[-1]
         tail_gaps = tail[-1]["n"] - g_last["n"] - len(tail)
         for g in tail:
-            numbered.append((j_last + g["n"] - g_last["n"], g))
-    else:
-        tail_gaps = 0
+            numbered.append((j_last + g["n"] - g_last["n"], g, None))
     starts_without_bytes = sum(1 for j in range(len(st)) if j not in used)
     rec_start = min(p[1] for p in pts)
     quiet_ms = (st[0] - rec_start) / 1000
     origin_ok = quiet_ms >= quiet_before_ms
-    # A lost FRAMES batch would leave verified frames without a start (unmatched > 0); with none, a packet that
-    # failed its CRC did not remove a counted start. Those failures are reported, not hidden.
-    complete = bool(origin_ok and unmatched == 0 and tail_gaps == 0)
+    by_wire = {j: g for j, g, _ in numbered}
+    offsets = {g["n"] - j for j, g, _ in numbered}
+    checks = dict(origin_quiet=origin_ok, start0_has_bytes=0 in by_wire, fchk_offset_constant=len(offsets) == 1,
+                  # The recorder counts decoded frames from 1 and DMA buffers from 1 after its own boot (it boots when
+                  # the recording opens its port): wire frame 0 must be count 1 in a recording whose first SYNC is
+                  # buffer 1, or frames before it may have been decoded and lost (a deleted head).
+                  origin_is_first_count=0 in by_wire and by_wire[0]["n"] == 1 == numbers[0]
+                  and min(s["buffers"] for s in sync if s["ch"] == channel) == 1,
+                  no_fchk_gap=fchk_gaps == 0, no_rejected_frame=rejected == 0, no_msq1_crc_failure=bad == 0,
+                  no_start_without_bytes=starts_without_bytes == 0, no_frame_without_start=unmatched == 0)
+    # A tail gap (tail_fchk_gaps) is always an FCHK gap or a rejected frame as well, so it needs no own check.
+    require(type(first_effect_frame) is int and first_effect_frame >= 0, "first_effect_frame must be >= 0")
+    boot = None
+    if first_effect_frame:
+        require(isinstance(origin_evidence, str) and origin_evidence.strip(),
+                "first_effect_frame needs evidence: why the first wire frames are boot frames")
+        n = first_effect_frame
+        black = [j for j in range(n) if j in by_wire and not any(by_wire[j]["data"])]
+        require(len(black) == n, f"wire frames 0..{n - 1} are not all verified and black: the boot frames are not shown")
+        require(len(st) > n, "no wire frame after the claimed boot frames")
+        gap_ms = (st[n] - st[n - 1]) / 1000
+        require(gap_ms >= boot_gap_ms,
+                f"wire frame {n} follows the last boot frame after {gap_ms:.1f} ms, under the {boot_gap_ms} ms boot gap")
+        boot = dict(frames=n, black=True, gap_ms=round(gap_ms, 3), boot_gap_ms=boot_gap_ms)
+    complete = all(checks.values())
     intervals = [(b - a) / 1000 for a, b in zip(st, st[1:])]
     med = sorted(intervals)[len(intervals) // 2] if intervals else 0
     long_intervals = [[i, round(v, 3)] for i, v in enumerate(intervals) if med and v > 1.5 * med]
-    # first_effect_frame: the wire frame that carries the origin (e.g. 1 when the firmware shows one boot frame before
-    # its first effect call); it must be named with its evidence and is kept in the side, never searched for.
-    require(type(first_effect_frame) is int and first_effect_frame >= 0, "first_effect_frame must be >= 0")
-    rows = [dict(frame=j - first_effect_frame, rgb=g["data"].hex(), recorder_us=int(ev_of(g["t_us"])), fchk_n=g["n"])
-            for j, g in numbered]
+    rows = []
+    for j, g, t in numbered:
+        row = dict(frame=j - first_effect_frame, wire_frame=j, rgb=g["data"].hex(), fchk_n=g["n"],
+                   recorder_us=int(ev_of(g["t_us"])))
+        if t is not None:
+            row["start_us"] = round(t, 3)
+        rows.append(row)
     doc = dict(schema=SCHEMA, leds=leds, order=order, inputs=[],
                source=dict(kind="chip", label=label, image_sha256=image_sha256, settings=settings or {},
                            transforms=[], recorder="tap v3 stream, WSF2 + FCHK CRC-32 + MSQ1 CRC-16",
@@ -245,12 +301,13 @@ def from_tap_stream(buf, *, leds, label, order="GRB", channel=0, quiet_before_ms
                            starts_without_verified_frame=starts_without_bytes,
                            verified_frames_without_start=unmatched, tail_frames_after_last_start_batch=len(tail),
                            tail_fchk_gaps=tail_gaps, quiet_before_first_frame_ms=round(quiet_ms, 3),
-                           first_effect_frame=first_effect_frame,
+                           first_effect_frame=first_effect_frame, boot_frames=boot, completeness_checks=checks,
                            median_period_ms=med, long_intervals=long_intervals[:20]),
                time=dict(source="recorder", exact=False, units="recorder event clock; not the renderer's millis()"),
-               frame_counter=dict(origin=origin, complete=complete, evidence=origin_evidence,
-                                  note="numbered on recorder frame starts (tail: FCHK numbers); complete = origin proven "
-                                       "by quiet, every verified frame paired with one start, contiguous tail numbers"),
+               frame_counter=dict(origin=origin, complete=complete,
+                                  evidence=origin_evidence or f"recording starts {quiet_ms:.1f} ms before wire frame 0",
+                                  note="numbered on recorder frame starts (tail: FCHK numbers); complete = every "
+                                       "check in source.completeness_checks holds"),
                frames=rows)
     return validate(doc)
 
@@ -278,70 +335,92 @@ def _hdr_value(rec, key):
     return None
 
 
-def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_ms=500.0, after_gap_ms=None,
+S3TAP_SAMPLES_PER_US = 8         # the S3 tap samples the LED line at 8 MHz
+S3TAP_BUFFER_SAMPLES = 32000     # one 4 ms DMA buffer; a SYNC record follows each buffer
+
+
+def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_ms=QUIET_BEFORE_MS, after_gap_ms=None,
                     image_sha256=None, settings=None, origin="first frame on the wire after the device reset",
                     origin_evidence=None):
-    """An S3 tap PSRAM capture. Frames are numbered on the capture's per-channel frame counter from the origin:
-    the first frame, proven by ``quiet_before_ms`` of capture before it, or with ``after_gap_ms`` the first frame
-    after the first longer interval (a reset observed inside the capture). The counter is complete when no buffer
-    was lost inside the numbered span and the frame counter is contiguous there."""
+    """An S3 tap PSRAM capture, numbered on the capture's per-channel frame counter from the origin.
+
+    Origin: the first frame, proven by ``quiet_before_ms`` of capture before it with no DMA buffer lost in that
+    quiet time; or, with ``after_gap_ms`` (a reset inside the capture, which needs evidence), the first frame after
+    the first longer interval, proven only if no buffer was lost inside that interval. The counter is complete when
+    the origin is proven, the counter is contiguous, no frame was rejected, and no buffer was lost in the span."""
     recs = parse_s3tap_blob(blob)
     frames = [r for r in recs if r["kind"] == 1 and r["ch"] == channel]
-    syncs = [r for r in recs if r["kind"] == 2 and r["ch"] == channel]
+    syncs = sorted((r for r in recs if r["kind"] == 2 and r["ch"] == channel), key=lambda r: r["a"])
     hdr = next((r for r in recs if r["kind"] == 0), None)
     require(frames and syncs and hdr, "capture lacks frames, SYNC records or its header")
     good = [r for r in frames if len(r["pl"]) == 3 * leds and zlib.crc32(r["pl"]) == r["c"]]
-    rejected = len(frames) - len(good)
-    times = [r["a"] / 8.0 for r in frames]  # sample index at 8 MHz -> microseconds
+    times = [r["a"] / S3TAP_SAMPLES_PER_US for r in frames]
     intervals = [(b - a) / 1000 for a, b in zip(times, times[1:])]
+
+    def lost_between(a0, a1):
+        inside = [r["c"] for r in syncs if a0 <= r["a"] <= a1 + S3TAP_BUFFER_SAMPLES]
+        before = [r["c"] for r in syncs if r["a"] < a0]
+        values = ([before[-1]] if before else []) + inside
+        return (max(values) - min(values)) if values else None
+
     if after_gap_ms is None:
         start_samples = _hdr_value(hdr, f"tot{channel}")
-        require(start_samples is not None, "capture header lacks the sample count at its start")
-        quiet_ms = (frames[0]["a"] - start_samples) / 8000.0
-        origin_ok = quiet_ms >= quiet_before_ms
+        start_lost = _hdr_value(hdr, f"gaps{channel}")
+        require(start_samples is not None and start_lost is not None,
+                "capture header lacks the sample count or the lost-buffer count at its start")
+        quiet_ms = (frames[0]["a"] - start_samples) / (S3TAP_SAMPLES_PER_US * 1000)
+        quiet_lost = max([r["c"] for r in syncs if r["a"] <= frames[0]["a"]] + [start_lost]) - start_lost
+        origin_ok = quiet_ms >= quiet_before_ms and quiet_lost == 0
         first = 0
-        rule = f"first frame, after {quiet_ms:.1f} ms of capture without frames"
+        rule = f"first frame, after {quiet_ms:.1f} ms of capture without frames; buffers lost in that time: {quiet_lost}"
+        evidence = origin_evidence or rule
     else:
+        require(isinstance(origin_evidence, str) and origin_evidence.strip(),
+                "a reset inside the capture (--after-gap-ms) needs evidence")
         gap = next((i for i, v in enumerate(intervals) if v > after_gap_ms), None)
         require(gap is not None, f"no interval above {after_gap_ms} ms in the capture")
-        first, origin_ok = gap + 1, True
-        rule = f"first frame after the first interval above {after_gap_ms} ms ({intervals[gap]:.1f} ms after frame {gap})"
+        gap_lost = lost_between(frames[gap]["a"], frames[gap + 1]["a"])
+        origin_ok = gap_lost == 0
+        first = gap + 1
+        rule = (f"first frame after the first interval above {after_gap_ms} ms ({intervals[gap]:.1f} ms after frame "
+                f"{gap}); buffers lost inside that interval: {gap_lost}")
+        evidence = origin_evidence
     n0 = frames[first]["n"]
-    span = [r for r in frames[first:]]
+    span = frames[first:]
     contiguous = all(b["n"] == a["n"] + 1 for a, b in zip(span, span[1:]))
-    lo, hi = span[0]["a"], span[-1]["a"]
-    lost = [r["c"] for r in syncs if lo <= r["a"] <= hi + 32000]
-    buffers_lost = (max(lost) - min(lost)) if lost else None
-    complete = bool(origin_ok and contiguous and buffers_lost == 0)
-    rows = [dict(frame=r["n"] - n0, rgb=r["pl"].hex(), recorder_us=int(r["a"] / 8)) for r in good if r["n"] >= n0]
+    rejected = sum(1 for r in span if r not in good)
+    buffers_lost = lost_between(span[0]["a"], span[-1]["a"])
+    complete = bool(origin_ok and contiguous and rejected == 0 and buffers_lost == 0)
+    rows = [dict(frame=r["n"] - n0, rgb=r["pl"].hex(), recorder_us=int(r["a"] / S3TAP_SAMPLES_PER_US))
+            for r in good if r["n"] >= n0]
     med = sorted(intervals[first:])[len(intervals[first:]) // 2] if intervals[first:] else 0
     doc = dict(schema=SCHEMA, leds=leds, order=order, inputs=[],
                source=dict(kind="chip", label=label, image_sha256=image_sha256, settings=settings or {}, transforms=[],
                            recorder="S3 tap PSRAM capture, per-frame CRC-32, SYNC lost-buffer counter",
-                           frames=len(frames), rejected_frames=rejected, frames_before_origin=first,
-                           counter_contiguous=contiguous, buffers_lost_in_span=buffers_lost, origin_rule=rule,
-                           median_period_ms=med,
+                           frames=len(frames), rejected_frames_in_span=rejected, frames_before_origin=first,
+                           counter_contiguous=contiguous, buffers_lost_in_span=buffers_lost, origin_proven=origin_ok,
+                           origin_rule=rule, median_period_ms=med,
                            long_intervals=[[i, round(v, 3)] for i, v in enumerate(intervals) if med and v > 1.5 * med][:20]),
                time=dict(source="recorder", exact=False, units="recorder sample clock; not the renderer's clock"),
-               frame_counter=dict(origin=origin, complete=complete, evidence=origin_evidence,
+               frame_counter=dict(origin=origin, complete=complete, evidence=evidence,
                                   note="capture frame counter from the origin; complete = origin proven, counter "
-                                       "contiguous, no buffer lost in the span"),
+                                       "contiguous, no rejected frame, no buffer lost in the span"),
                frames=rows)
     return validate(doc)
 
 
 # ---------------------------------------------------------------- Exoy run_whole (QEMU) wire records
 
-def from_run_whole(run, *, channel, label, leds=480, origin="first-transmission"):
+def from_run_whole(run, *, channel, label, leds, origin="first transmission of the emulator run",
+                   origin_evidence="the emulator boots from reset; transmission 0 is the first RMT frame of the run"):
     """``run_whole.py`` output: wire-frames.jsonl + wire-ch<N>.bin, decoded wire bytes in GRB order.
 
     The emulator's guest clock is not recorded per renderer call here, so time is ``none``; the counter is the
-    transmission number from the first transmission of the run (boot)."""
+    transmission number from the first transmission of the run."""
     run = Path(run)
     records = [json.loads(x) for x in (run / "wire-frames.jsonl").read_text().splitlines() if x.strip()]
     data = (run / f"wire-ch{channel}.bin").read_bytes()
-    rows, missing = [], 0
-    k = 0
+    rows, missing, k = [], 0, 0
     for r in records:
         if r.get("ch") != channel:
             continue
@@ -353,7 +432,8 @@ def from_run_whole(run, *, channel, label, leds=480, origin="first-transmission"
     doc = dict(schema=SCHEMA, leds=leds, order="GRB", inputs=[],
                source=dict(kind="emulator", label=label, transforms=[], undecoded=missing),
                time=dict(source="none", exact=False, units="guest time not recorded as renderer input"),
-               frame_counter=dict(origin=origin, complete=missing == 0, note="transmission number on this channel"),
+               frame_counter=dict(origin=origin, complete=missing == 0, evidence=origin_evidence,
+                                  note="transmission number on this channel"),
                frames=rows)
     return validate(doc)
 

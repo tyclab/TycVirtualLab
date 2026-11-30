@@ -34,14 +34,19 @@ from __future__ import annotations
 import struct
 
 from .model import LabError, require
-from .strict import SCHEMA, validate
+from .strict import validate
 from .strict_import import _crc16
 
 MAGIC = b"LFT1"
+# Join tolerance: the device's show time (esp_timer, just before the bus starts) and the recorder's frame-start edge
+# differ by the bus start latency, which varies from frame to frame by the render-time jitter; 300 us is above the
+# measured start-to-start jitter of the bench recordings (well under 100 us) and far below one frame (16-26 ms).
+JOIN_TOLERANCE_US = 300
 
 
 def parse(buf):
-    """All CRC-valid records, in order, plus the count of framed records that failed their CRC."""
+    """All valid records, in order, plus the count of framed records that failed their CRC or whose payload does not
+    match its kind's layout (counted, never raised)."""
     out, bad, i, n = [], 0, 0, len(buf)
     while True:
         i = buf.find(MAGIC, i)
@@ -57,7 +62,10 @@ def parse(buf):
             i += 1
             continue
         payload = bytes(buf[i + 8:end])
-        out.append(dict(kind=kind, offset=i, **(_decode(kind, payload))))
+        try:
+            out.append(dict(kind=kind, offset=i, **(_decode(kind, payload))))
+        except (struct.error, LabError):
+            bad += 1
         i = end + 2
     return out, bad
 
@@ -80,6 +88,7 @@ def _decode(kind, p):
                     music=bool(music), rng_count=rng_count, rng=rng, skipped=skipped)
     if kind != 1:
         return dict(payload=p.hex())
+    require(len(p) >= 31, "kind 1 record is shorter than its fixed fields")
     show_index, service_index, now_up, strip_now, millis_end, show_us, origin, bri, rng_count, rng_logged = \
         struct.unpack_from("<IIIIIIBBBB", p, 0)
     at = 28
@@ -122,15 +131,16 @@ def encode(record):
     return MAGIC + body + struct.pack("<H", _crc16(body))
 
 
-def join(chip_side, records, *, tolerance_us=300):
-    """Attach telemetry to a tap-stream side numbered from the reset.
+def join(chip_side, records, *, tolerance_us=JOIN_TOLERANCE_US):
+    """Attach telemetry to a tap-stream side.
 
-    Frame k of ``chip_side`` takes the record with ``show_index`` k. The join is accepted only if, for every pair
-    of consecutive joined frames, the device's show interval (show_us) and the recorder's interval (recorder_us)
-    agree within ``tolerance_us``: a check of the one-to-one mapping, with nothing chosen to make it agree.
-    A frame whose millis_end differs from now_up keeps ``now`` but gets no ``millis``: an effect's millis()
-    read in that frame is ambiguous, so the frame cannot pair by time. The interval check detects a shifted
-    mapping only where intervals vary (the boot stall, a slow frame); constant intervals cannot reveal a shift.
+    A row takes the record whose ``show_index`` equals its ``wire_frame`` (the wire number from the reset, also when
+    the side's ``frame`` key starts later). The join is accepted only if, for every pair of consecutive wire frames,
+    the device's show interval (show_us) and the recorder's frame-start interval (start_us) agree within
+    ``tolerance_us``: a check of the one-to-one mapping, with nothing chosen to make it agree. The check detects a
+    shifted mapping only where intervals vary (a boot stall, a slow frame). A row without a record is dropped and
+    counted. A frame whose millis() moved during the render keeps ``now`` but gets no ``millis``: it cannot pair by
+    time and the comparator counts it as unkeyed.
     """
     validate(chip_side)
     require(chip_side["frame_counter"].get("complete"), "the chip side's frame counter is not proven complete")
@@ -140,10 +150,12 @@ def join(chip_side, records, *, tolerance_us=300):
     for r in k1:
         require(r["show_index"] not in by_show, f"show_index {r['show_index']} repeats")
         by_show[r["show_index"]] = r
-    frames, joined, ambiguous, prev, bad_intervals = [], 0, 0, None, []
+    frames, ambiguous, without_record, checked, prev, bad_intervals = [], 0, 0, 0, None, []
     for f in chip_side["frames"]:
-        r = by_show.get(f["frame"])
+        wire = f.get("wire_frame", f["frame"])
+        r = by_show.get(wire)
         if r is None:
+            without_record += 1
             continue
         row = dict(f, now=r["strip_now"], reads={"rng": r["rng_count"]})
         if r["millis_end"] == r["now_up"]:
@@ -154,26 +166,30 @@ def join(chip_side, records, *, tolerance_us=300):
             row["rng"] = r["rng"]
         if r["audio"]:
             row["audio"] = [r["audio"]["volume_smth"], r["audio"]["volume_raw"]] + r["audio"]["geq"]
-        if prev is not None and f["frame"] == prev[0]["frame"] + 1:
-            device = (r["show_us"] - prev[1]["show_us"]) & 0xFFFFFFFF
-            recorder = f["recorder_us"] - prev[0]["recorder_us"]
+        if prev is not None and wire == prev[0] + 1 and "start_us" in f and "start_us" in prev[1]:
+            device = (r["show_us"] - prev[2]["show_us"]) & 0xFFFFFFFF
+            recorder = f["start_us"] - prev[1]["start_us"]
+            checked += 1
             if abs(device - recorder) > tolerance_us:
-                bad_intervals.append([f["frame"], device, recorder])
-        prev = (f, r)
+                bad_intervals.append([wire, device, round(recorder, 3)])
+        prev = (wire, f, r)
         frames.append(row)
-        joined += 1
     if bad_intervals:
         raise LabError(f"telemetry and recording disagree on {len(bad_intervals)} frame intervals, first "
                        f"{bad_intervals[0]}: the show index is not the wire frame number")
-    inputs = [name for name in ("rng", "audio") if frames and all(name in row for row in frames)]
+    require(frames, "no row has a telemetry record")
+    require(checked > 0, "no frame interval could be checked (rows lack start_us): the mapping is not verified")
+    inputs = (["now"] + [name for name in ("millis", "rng", "audio") if all(name in row for row in frames)])
     for row in frames:
         for name in ("rng", "audio"):
             if name in row and name not in inputs:
                 del row[name]
     doc = dict(chip_side, frames=frames, inputs=inputs,
                time=dict(source="telemetry", exact=True,
-                         units="device millis()/strip.now from LFT1 records joined by show index"),
-               source=dict(chip_side["source"], telemetry=dict(records=len(k1), joined=joined,
+                         units="device millis()/strip.now from LFT1 records joined by show index = wire frame"),
+               source=dict(chip_side["source"], telemetry=dict(records=len(k1), joined=len(frames),
+                                                                rows_without_record=without_record,
+                                                                intervals_checked=checked,
                                                                 ambiguous_millis_frames=ambiguous,
-                                                                dropped=sum(r["dropped"] for r in k1))))
+                                                                dropped_by_device=sum(r["dropped"] for r in k1))))
     return validate(doc)
