@@ -47,6 +47,13 @@ def with_audio(doc, value=0):
     return doc
 
 
+def unread(doc):
+    """Every frame shows that the code read no rng and no audio: those inputs are then known (zero reads)."""
+    for f in doc["frames"]:
+        f["reads"] = dict(f.get("reads", {}), rng=0, audio=0)
+    return doc
+
+
 def flip(doc, frame, byte, mask=1):
     f = next(x for x in doc["frames"] if x["frame"] == frame)
     data = bytearray.fromhex(f["rgb"])
@@ -87,13 +94,13 @@ class CompareTests(unittest.TestCase):
         self.assertEqual((r["verdict"], r["pairs"], r["differing_bytes"]), ("EXACT", 8, 0))
 
     def test_every_difference_in_every_frame_is_listed(self):
-        right = side("port-host")
+        right = unread(side("port-host"))
         flip(right, 3, 1, 4)
         flip(right, 3, 5, 1)
         flip(right, 6, 3, 9)
         flip(right, 7, 0, 2)
-        r = compare(side(), right)
-        self.assertEqual(r["verdict"], "DIFFERENT")
+        r = compare(unread(side()), right)
+        self.assertEqual((r["verdict"], r["exit"]), ("DIFFERENT", 1))
         self.assertEqual([(d["frame"], d["led"], d["channel"]) for d in r["differences"]],
                          [(3, 0, "R"), (3, 1, "B"), (6, 1, "G"), (7, 0, "G")])
         self.assertEqual([p["frame"] for p in r["per_frame"]], [3, 6, 7])
@@ -101,8 +108,8 @@ class CompareTests(unittest.TestCase):
         self.assertTrue(any("diff frame 7 led 0 G" in x for x in lines(r)))
 
     def test_input_mismatch_outranks_bytes(self):
-        left = with_audio(side())
-        right = with_audio(side("port-host"))
+        left = unread(with_audio(side()))
+        right = unread(with_audio(side("port-host")))
         right["frames"][4]["audio"] = [7]
         flip(right, 5, 0)
         r = compare(left, right)
@@ -161,7 +168,7 @@ class CompareTests(unittest.TestCase):
         for f in right["frames"]:
             f["frame"] += 1
         r = compare(side(), right, pairing="frame")
-        self.assertEqual((r["verdict"], r["unpaired"]), ("DIFFERENT", {"left": 1, "right": 1}))
+        self.assertEqual((r["verdict"], r["unpaired"]), ("DIFFERENT-INPUTS-UNRECORDED", {"left": 1, "right": 1}))
 
     def test_static_content_is_uninformative(self):
         frames = [dict(frame=i, millis=i, now=i, rgb="010000010000") for i in range(5)]
@@ -198,13 +205,14 @@ class PrecedenceTests(unittest.TestCase):
         r = compare(left, flip(chip(), 3, 0), pairing="frame")
         self.assertEqual((r["verdict"], r["exit"]), ("INCOMPLETE", 2))
         self.assertEqual(r["differing_frames_inputs_unknown"], [3])
-        self.assertEqual(r["per_frame"], [dict(frame=3, bytes=1, leds=1, inputs_unknown=["millis", "now"])])
+        self.assertEqual(r["per_frame"], [dict(frame=3, bytes=1, leds=1, inputs_unknown=["millis", "now"],
+                                               inputs_unrecorded=["rng", "audio"])])
         self.assertTrue(any("differing frame(s) whose inputs are not known equal" in x and "[3]" in x
                             for x in r["incomplete_reasons"]))
 
     def test_difference_with_every_input_known_equal_is_different(self):
         left = side(inputs=["millis", "now"])
-        left["frames"][5]["reads"] = {"clock": 0}  # this frame shows it read no clock
+        left["frames"][5]["reads"] = {"clock": 0, "rng": 0, "audio": 0}  # this frame shows it read none of them
         r = compare(left, flip(flip(chip(), 3, 0), 5, 0), pairing="frame")
         self.assertEqual(r["verdict"], "DIFFERENT")
         self.assertEqual(r["differing_frames_inputs_unknown"], [3])
@@ -215,6 +223,45 @@ class PrecedenceTests(unittest.TestCase):
             f["reads"] = {"rng": 3}
         r = compare(left, flip(side("port-host"), 2, 0), pairing="frame")
         self.assertEqual((r["verdict"], r["differing_frames_inputs_unknown"]), ("INCOMPLETE", [2]))
+
+
+class UnrecordedInputTests(unittest.TestCase):
+    def test_difference_with_inputs_nobody_recorded_is_not_different(self):
+        # Two chip recordings of one binary: no side records the clock, rng or audio, and none shows them unread.
+        r = compare(chip(), flip(chip(), 3, 0), pairing="frame")
+        self.assertEqual((r["verdict"], r["exit"]), ("DIFFERENT-INPUTS-UNRECORDED", 6))
+        self.assertEqual(r["differing_frames_inputs_unrecorded"], [3])
+        self.assertEqual(r["per_frame"][0]["inputs_unrecorded"], ["millis", "now", "rng", "audio"])
+        self.assertTrue(any("recorded by neither side and not shown unread" in x and "[3]" in x
+                            for x in r["incomplete_reasons"]))
+
+    def test_inputs_shown_unread_count_as_known(self):
+        left, right = unread(chip()), flip(unread(chip()), 3, 0)
+        for d in (left, right):
+            for f in d["frames"]:
+                f["reads"]["clock"] = 0
+        self.assertEqual(compare(left, right, pairing="frame")["verdict"], "DIFFERENT")
+        right["frames"][3]["reads"].pop("clock")  # left still shows the clock unread in frame 3
+        self.assertEqual(compare(left, right, pairing="frame")["verdict"], "DIFFERENT")
+        left["frames"][3]["reads"].pop("clock")
+        self.assertEqual(compare(left, right, pairing="frame")["verdict"], "DIFFERENT-INPUTS-UNRECORDED")
+
+    def test_one_frame_with_every_input_known_makes_it_different(self):
+        left, right = chip(), flip(flip(chip(), 3, 0), 5, 0)
+        for d in (left, right):
+            d["frames"][5]["reads"] = dict(clock=0, rng=0, audio=0)
+        r = compare(left, right, pairing="frame")
+        self.assertEqual((r["verdict"], r["differing_frames_inputs_unrecorded"]), ("DIFFERENT", [3]))
+
+    def test_one_sided_input_outranks_unrecorded_inputs_in_a_frame(self):
+        r = compare(side(inputs=["millis", "now"]), flip(chip(), 3, 0), pairing="frame")
+        self.assertEqual((r["verdict"], r["differing_frames_inputs_unknown"]), ("INCOMPLETE", [3]))
+        self.assertEqual(r["differing_frames_inputs_unrecorded"], [])
+
+    def test_equal_bytes_with_unrecorded_inputs_stay_exact(self):
+        r = compare(chip(), chip(), pairing="frame")
+        self.assertEqual(r["verdict"], "EXACT")
+        self.assertEqual(r["unrecorded_inputs"], ["millis", "now", "rng", "audio"])
 
 
 class FrameCounterUnderTimePairingTests(unittest.TestCase):
@@ -319,10 +366,13 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(exit_code(r, c), 5)
 
     def test_exit_5_never_hides_a_difference(self):
-        right = flip(side("port-host"), 2, 0)
-        r = compare(side(), right)
-        c = controls(side(), right)
+        right = flip(unread(side("port-host")), 2, 0)
+        r = compare(unread(side()), right)
+        c = controls(unread(side()), right)
         self.assertEqual((r["verdict"], exit_code(r, c)), ("DIFFERENT", 1))
+        r = compare(side(), flip(side("port-host"), 2, 0))
+        self.assertEqual((r["verdict"], exit_code(r, controls(side(), flip(side("port-host"), 2, 0)))),
+                         ("DIFFERENT-INPUTS-UNRECORDED", 6))
 
     def test_rerender_that_changes_output_fails_as_required(self):
         wrong = rerendered(flip(side("port-host"), 5, 2, 3))
@@ -412,33 +462,68 @@ class RerenderVerificationTests(unittest.TestCase):
         wrong = rerendered(flip(side("port-host"), 5, 2, 3), late_ms=0)
         refused(self, controls(side(), side("port-host"), rerenders=[wrong]), "no compared frame qualifies")
 
-    def test_history_counts_only_frames_rendered_at_their_key_time(self):
+    def test_history_must_be_rendered_at_the_replaced_clock(self):
         late = rerendered(flip(side("port-host"), 5, 2, 3), input="history", late_ms=24)
-        refused(self, controls(side(), side("port-host"), rerenders=[late]), "no compared frame qualifies")
+        refused(self, controls(side(), side("port-host"), rerenders=[late]), "8 compared frame(s) were rendered with "
+                "a clock other than the replaced side's")
+        partly = rerendered(flip(flip(side("port-host"), 0, 2, 3), 5, 2, 3), input="history")
+        partly["frames"][5]["rendered_ms"] += 1  # one frame rendered at another clock: not a history-only change
+        refused(self, controls(side(), side("port-host"), rerenders=[partly]), "1 compared frame(s)")
         clockless = rerendered(flip(chip(), 5, 2, 3), input="history")  # no clock shown: no frame proves its time
         refused(self, controls(chip(), chip(), pairing="frame", rerenders=[clockless]), "no compared frame qualifies")
-        partly = rerendered(flip(flip(side("port-host"), 0, 2, 3), 5, 2, 3), input="history")
-        partly["frames"][5]["rendered_ms"] += 24  # this frame was rendered at another time: it does not count
-        c = controls(side(), side("port-host"), rerenders=[partly])
+        good = rerendered(flip(flip(side("port-host"), 0, 2, 3), 5, 2, 3), input="history")
+        c = controls(side(), side("port-host"), rerenders=[good])
         run = c["wrong_input"]["runs"][0]
         self.assertTrue(run["valid"] and run["failed_as_required"] and c["ok"])
-        self.assertEqual((run["counted_frames"], run["dependence_changed_frames"]), (7, 1))
+        self.assertEqual((run["counted_frames"], run["dependence_changed_frames"]), (8, 2))
 
     def test_control_is_judged_on_counted_frames_only(self):
-        # The only change sits in a frame rendered at another time: it does not count.
-        wrong = rerendered(flip(side("port-host"), 5, 2, 3), input="history")
-        wrong["frames"][5]["rendered_ms"] += 24
+        # The only change sits in a frame rendered with the correct clock: a wrong clock does not count it.
+        wrong = rerendered(flip(side("port-host"), 5, 2, 3))
+        wrong["frames"][5]["rendered_ms"] = wrong["frames"][5]["millis"]
         c = controls(side(), side("port-host"), rerenders=[wrong])
         run = c["wrong_input"]["runs"][0]
         self.assertTrue(run["valid"])
+        self.assertEqual(run["counted_frames"], 7)
         self.assertFalse(run["failed_as_required"])
-        self.assertEqual(c["independent_of"], ["history"])
+        self.assertEqual(c["independent_of"], ["clock"])
         # A baseline difference outside the counted frames does not hide a change inside them.
         right = flip(side("port-host"), 6, 0)
-        wrong = rerendered(flip(copy.deepcopy(right), 2, 0), input="history")
-        wrong["frames"][6]["rendered_ms"] += 24
+        wrong = rerendered(flip(copy.deepcopy(right), 2, 0))
+        wrong["frames"][6]["rendered_ms"] = wrong["frames"][6]["millis"]
         c = controls(side(), right, rerenders=[wrong])
         self.assertTrue(c["wrong_input"]["runs"][0]["failed_as_required"])
+
+    def test_frame_offset_only_for_a_wrong_history(self):
+        # A genuine history render (relabelled by one call) declared as a wrong rng: the reviewer's probe.
+        wrong = rerendered(flip(side("port-host"), 5, 2, 3), input="rng", change="different RNG seed")
+        wrong["source"]["frame_offset"] = 1
+        refused(self, controls(side(), side("port-host"), rerenders=[wrong]), "frame offset 1",
+                "input rng is not recorded on both sides")
+        wrong = rerendered(with_audio(side("port-host"), 9), input="audio")
+        wrong["source"]["frame_offset"] = 1
+        refused(self, controls(with_audio(side()), with_audio(side("port-host")), rerenders=[wrong]), "frame offset 1")
+
+    def test_clock_change_only_for_a_wrong_clock(self):
+        # A +7 ms clock render declared as a wrong audio input: the reviewer's probe.
+        wrong = rerendered(with_audio(side("port-host"), 9), input="audio", late_ms=7)
+        refused(self, controls(with_audio(side()), with_audio(side("port-host")), rerenders=[wrong]),
+                "8 compared frame(s) were rendered with a clock other than the replaced side's")
+
+    def test_wrong_rng_or_audio_must_be_recorded_on_both_sides_and_differ(self):
+        for name in ("rng", "audio"):
+            wrong = rerendered(flip(side("port-host"), 5, 2, 3), input=name)
+            refused(self, controls(side(), side("port-host"), rerenders=[wrong]),
+                    f"input {name} is not recorded on both sides")
+        same = rerendered(flip(with_audio(side("port-host")), 5, 2, 3), input="audio")
+        refused(self, controls(with_audio(side()), with_audio(side("port-host")), rerenders=[same]),
+                "no compared frame qualifies")
+        partly = rerendered(with_audio(side("port-host")), input="audio")
+        partly["frames"][2]["audio"] = [5]
+        c = controls(with_audio(side()), with_audio(side("port-host")), rerenders=[partly])
+        run = c["wrong_input"]["runs"][0]
+        self.assertTrue(run["valid"] and run["failed_as_required"])
+        self.assertEqual(run["counted_frames"], 1)
 
     def test_undeclared_input_change_is_not_a_control(self):
         wrong = rerendered(with_audio(flip(side("port-host"), 5, 2, 3), 9))
@@ -755,13 +840,16 @@ class BootClaimTests(unittest.TestCase):
             for f in d["frames"]:
                 f["frame"] = f["wire_frame"]
 
-        for mutate in (gap, floor, missing, lit, starts, numbering):
+        def count_dropped(d):  # rows still numbered after one boot frame, the source no longer says so
+            d["source"]["first_effect_frame"] = 0
+
+        for mutate in (gap, floor, missing, lit, starts, numbering, count_dropped):
             r = self.pair(mutate)
             self.assertEqual(r["verdict"], "INCOMPLETE", mutate.__name__)
             self.assertTrue(any("boot frame" in x for x in r["pairing_problems"]), (mutate.__name__, r))
 
 
-def blob(frames, *, lost_at=None, bad_crc=(), quiet_ms=1000.0, gap_after=None):
+def blob(frames, *, lost_at=None, bad_crc=(), quiet_ms=1000.0, gap_after=None, gaps=None):
     """A synthetic S3 tap capture: HDR (sample count and lost-buffer count at start), FRAME and SYNC records."""
     def rec(kind, ch, payload=b"", n=0, a=0, b=0, c=0):
         head = struct.pack("<BBHIQQIIII", kind, ch, len(payload), n, a, b, c, 0, 0, 0)
@@ -774,7 +862,8 @@ def blob(frames, *, lost_at=None, bad_crc=(), quiet_ms=1000.0, gap_after=None):
     frame_points = []
     for i, data in enumerate(frames):
         frame_points.append(a)
-        a += 24000 * 8 + (900_000 * 8 if gap_after is not None and i == gap_after else 0)
+        gaps = gaps if gaps is not None else ({gap_after: 900} if gap_after is not None else {})
+        a += 24000 * 8 + gaps.get(i, 0) * 8000  # gaps: extra milliseconds after frame i
     events = [("s", p) for p in sync_points] + [("f", p, i) for i, p in enumerate(frame_points)]
     events.sort(key=lambda e: e[1])
     for e in events:
@@ -829,16 +918,48 @@ class S3TapTests(unittest.TestCase):
         self.assertFalse(doc["source"]["origin_proven"])
         self.assertFalse(doc["frame_counter"]["complete"])
 
-    def test_reset_inside_the_capture(self):
-        data, points = blob(self.frames(), gap_after=1)
+    def reset_frames(self):
+        """Two lit frames, a 924 ms reset gap, one black boot frame, a 924 ms boot gap, four effect frames."""
+        frames = self.frames()
+        return frames[:2] + [bytes(1440)] + frames[2:], {1: 900, 2: 900}
+
+    def test_reset_inside_the_capture_needs_shown_boot_frames(self):
+        frames, gaps = self.reset_frames()
+        data, points = blob(frames, gaps=gaps)
         with self.assertRaisesRegex(LabError, "evidence"):
-            from_s3tap_blob(data, leds=480, label="b", after_gap_ms=300)
-        doc = from_s3tap_blob(data, leds=480, label="b", after_gap_ms=300, origin_evidence="reset logged at frame 2")
+            from_s3tap_blob(data, leds=480, label="b", after_gap_ms=500, first_effect_frame=1)
+        with self.assertRaisesRegex(LabError, "floor"):
+            s3(data, after_gap_ms=300, first_effect_frame=1)
+        with self.assertRaisesRegex(LabError, "a gap alone"):
+            s3(data, after_gap_ms=500)
+        doc = s3(data, after_gap_ms=500, first_effect_frame=1, origin="effect call 0")
         self.assertTrue(doc["frame_counter"]["complete"])
-        self.assertEqual((doc["frames"][0]["frame"], doc["source"]["frames_before_origin"]), (0, 2))
-        data, _ = blob(self.frames(), gap_after=1, lost_at=(points[2] - 400 * 8000, points[2] - 400 * 8000 + 1))
-        doc = from_s3tap_blob(data, leds=480, label="b", after_gap_ms=300, origin_evidence="reset logged at frame 2")
-        self.assertFalse(doc["source"]["origin_proven"])
+        self.assertEqual([(f["frame"], f["wire_frame"]) for f in doc["frames"]][:3], [(-1, 0), (0, 1), (1, 2)])
+        self.assertEqual(doc["source"]["frames_before_origin"], 2)
+        self.assertEqual((doc["source"]["first_effect_frame"], doc["source"]["boot_frames"]["frames"]), (1, 1))
+        self.assertGreaterEqual(doc["source"]["boot_frames"]["gap_ms"], 900)
+        r = compare(doc, copy.deepcopy(doc), pairing="frame")
+        self.assertEqual((r["verdict"], r["pairing_problems"]), ("EXACT", []))
+        data, _ = blob(frames, gaps=gaps, lost_at=(points[2] - 400 * 8000, points[2] - 400 * 8000 + 1))
+        self.assertFalse(s3(data, after_gap_ms=500, first_effect_frame=1)["source"]["origin_proven"])
+
+    def test_reset_claims_the_recording_does_not_show_are_refused(self):
+        lit, _ = blob(self.frames(), gaps={1: 900, 2: 900})  # the frame after the reset gap is lit
+        with self.assertRaisesRegex(LabError, "not all verified and black"):
+            s3(lit, after_gap_ms=500, first_effect_frame=1)
+        frames, _ = self.reset_frames()
+        short, _ = blob(frames, gaps={1: 900})  # no silence after the boot frame
+        with self.assertRaisesRegex(LabError, "boot gap"):
+            s3(short, after_gap_ms=500, first_effect_frame=1)
+        stall, _ = blob(frames, gaps={1: 400, 2: 900})  # the first long interval is under the floor
+        with self.assertRaisesRegex(LabError, "black"):
+            s3(stall, after_gap_ms=500, first_effect_frame=1)
+        broken, _ = blob(frames, gaps={1: 900, 2: 900}, bad_crc={2})  # the black boot frame fails its CRC
+        with self.assertRaisesRegex(LabError, "not all verified and black"):
+            s3(broken, after_gap_ms=500, first_effect_frame=1)
+        data, _ = blob(frames, gaps={1: 900, 2: 900})
+        with self.assertRaisesRegex(LabError, "boot gap"):
+            s3(data, after_gap_ms=500, first_effect_frame=1, boot_gap_ms=0)
 
 
 class RunWholeTests(unittest.TestCase):

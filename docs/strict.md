@@ -18,8 +18,9 @@ inputs, are the output bytes identical?
   give INPUT-MISMATCH. Under time pairing the frame counter is an input too when both sides count from one origin
   and both counters are proven: equal clock values at different call numbers are different inputs. An input
   recorded on one side only is accepted only if a side shows the code's reads of that kind (`reads`) and every side
-  that shows them shows none in that frame. A read that neither side records blocks EXACT. Inputs neither side
-  records are printed with every result.
+  that shows them shows none in that frame. A read that neither side records blocks EXACT. An input that neither
+  side records and no side shows unread is unknown: equal bytes stay EXACT, but differing bytes cannot be called
+  DIFFERENT (see the verdicts). Inputs neither side records are printed with every result.
 - **Relabelled sides are controls only.** A side whose keys come from another trace (`keys_from`) or whose frames
   are relabelled by a frame offset (`frame_offset`) must declare `source.wrong_input`; the comparator refuses such a
   side as a comparison side and uses it only with `--rerender`.
@@ -29,10 +30,13 @@ inputs, are the output bytes identical?
 - **Exact bytes.** Every differing byte is listed with frame, LED, channel and both values (`--diffs FILE` writes
   the full list as TSV).
 - **Verdicts.** Order: invalid pairing → INCOMPLETE (2); INPUT-MISMATCH (3); DIFFERENT (1: a frame differs whose
-  inputs are all known equal); INCOMPLETE (2: differences only in frames whose inputs are not known equal, which are
-  listed in `differing_frames_inputs_unknown`; unpaired or unkeyed frames, inputs not shown unread, reads nobody
-  recorded, rows the telemetry join dropped (`source.telemetry.rows_without_record`)); UNINFORMATIVE (4: fewer than
-  two distinct lit frames per side); EXACT (0).
+  every input is recorded on both sides and equal, or shown unread with zero reads); DIFFERENT-INPUTS-UNRECORDED
+  (6: bytes differ, but every differing frame has an input that neither side records and no side shows unread,
+  listed in `differing_frames_inputs_unrecorded`; for example two chip recordings, which record no clock);
+  INCOMPLETE (2: differences only in frames with an input recorded on one side only or read and recorded by
+  neither, listed in `differing_frames_inputs_unknown`; unpaired or unkeyed frames, inputs not shown unread, reads
+  nobody recorded, rows the telemetry join dropped (`source.telemetry.rows_without_record`)); UNINFORMATIVE (4:
+  fewer than two distinct lit frames per side); EXACT (0).
 - **Controls.** `--controls` runs:
   - a planted fault: one bit flipped in a byte that is equal on both sides in a paired frame; it must add exactly
     one difference, at that place;
@@ -42,13 +46,15 @@ inputs, are the output bytes identical?
     for nothing) unless it shows it is a separate render by the same renderer and output path: `backend`,
     `execution_kind`, `profile_sha256`, `bus` and `transforms` equal to the replaced side's; `input_sha256` and
     `capture_sha256` recorded on both and different, and a different `request_id` where both record one. A relabel
-    of the same capture or an edited copy of a side fails these checks. Only frames that carry the declared change
-    count: for a wrong clock, frames rendered (`rendered_ms`) with a clock other than the replaced side's; for a
-    wrong history, frames rendered at the replaced side's clock, so a frame rendered at a neighbour's time (a
-    relabel in effect) never counts as history evidence. A re-render that also changes an undeclared input is
-    refused. A control fails as required only when, on the counted frames, the declared input's mismatches or the
-    differing bytes grow; unpaired frames do not count. A verified re-render that changes nothing is reported as
-    independence from that input.
+    of the same capture or an edited copy of a side fails these checks. The declared kind must match what the sides
+    show changed: a frame offset only for a wrong history; a rendered clock (`rendered_ms`) other than the replaced
+    side's, in any compared frame, only for a wrong clock (so a history render drawn at a neighbour's time, a
+    relabel in effect, is refused); a wrong rng or audio only when that input is recorded on both sides. Only frames
+    that carry the declared change count: for a wrong clock, frames rendered with another clock; for rng or audio,
+    frames whose value differs; for a wrong history, every frame with a clock on the replaced side. A re-render
+    that also changes an undeclared input is refused. A control fails as required only when, on the counted frames,
+    the declared input's mismatches or the differing bytes grow; unpaired frames do not count. A verified re-render
+    that changes nothing is reported as independence from that input.
 
   An EXACT whose planted fault and at least one wrong-input control did not both fail as required exits 5; any
   other verdict keeps its own exit code.
@@ -84,9 +90,14 @@ inputs, are the output bytes identical?
   recording; the tool now checks the recording itself.
 - `tap-stream --telemetry UART_LOG`: the same recording joined with the device's `LFT1` frame records (below);
   the side then carries the device's own `millis`/`strip.now` and can pair by time.
-- `s3tap-blob`: an S3 tap PSRAM capture, numbered on its per-channel frame counter. The origin is the first frame
-  after quiet capture (`--quiet-before-ms`, recorded) with no DMA buffer lost in that time, or, with
-  `--after-gap-ms`, the first frame after a reset inside the capture with no buffer lost in that gap.
+- `s3tap-blob`: an S3 tap PSRAM capture, numbered on its per-channel frame counter from the reset: the start of
+  the capture after quiet (`--quiet-before-ms`, recorded) with no DMA buffer lost in that time, or, with
+  `--after-gap-ms` (at least 500), a reset inside the capture at the first longer interval with no buffer lost in
+  it. A gap alone is no proof of a reset (the Exoy chip stalls 373 ms, the factory GLORB 828 ms), so that path
+  also needs the boot frames shown, as for a tap-stream: `--first-effect-frame N` frames after the gap verified and
+  black, then at least `--boot-gap-ms` before frame N. Rows keep `wire_frame`, and the comparator checks the claim
+  again. The Exoy v2.1 boot 2 capture cannot be imported this way: its reset gap is 325.9 ms and the frames after
+  it are the boot animation, not black.
 - `run-whole`: Exoy `run_whole.py` wire records, numbered by transmission; `--leds` is required.
 
 ## Port telemetry (`LFT1`)
@@ -101,7 +112,8 @@ show intervals and the recorder's frame-start intervals (`start_us`) disagree by
 interval can be checked. The 300 µs is not measured: it assumes the device-to-wire latency (bus start after
 `show_us`) varies less than that; it has not been measured on an image that writes `LFT1` records. Each joined side
 records the tolerance. Rows without a record are dropped and counted, and a nonzero count blocks EXACT. A frame
-whose `millis()` moved during the render gets no `millis` key. Records are dropped, never queued, when the device's UART buffer is full; the next record counts the drops.
+whose `millis()` moved during the render gets no `millis` key. Records are dropped, never queued, when the device's
+UART buffer is full; the next record counts the drops.
 
 ## What it replaces
 

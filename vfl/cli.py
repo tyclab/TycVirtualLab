@@ -83,7 +83,11 @@ def parser():
                    help="both captures come from one implementation: a repeatability check, not a comparison of two")
     c.add_argument("--unverified", action="store_true", help="explicitly compare standalone imports without completed-run verification")
     c.add_argument("--out")
-    s = sub.add_parser("strict", help="strict comparison: recorded keys, equal inputs, exact bytes, all differences")
+    s = sub.add_parser("strict", help="strict comparison: recorded keys, equal inputs, exact bytes, all differences",
+                       epilog="exit codes: 0 EXACT, 1 DIFFERENT (a frame differs whose every input is recorded and "
+                              "equal or shown unread), 2 INCOMPLETE, 3 INPUT-MISMATCH, 4 UNINFORMATIVE, 5 EXACT whose "
+                              "controls did not fail as required, 6 DIFFERENT-INPUTS-UNRECORDED (bytes differ while "
+                              "some input of every differing frame is recorded by neither side)")
     s.add_argument("left", help="vfl.strict-frames.v1 file")
     s.add_argument("right", help="vfl.strict-frames.v1 file")
     s.add_argument("--pairing", choices=["time", "frame"], default="time",
@@ -124,15 +128,16 @@ def parser():
                     help="recording time without frames required before the first frame (origin proof; at least "
                          "500, recorded in the side)")
     si.add_argument("--after-gap-ms", type=float,
-                    help="s3tap-blob: origin = first frame after the first longer interval (a reset inside the "
-                         "capture; needs --origin-evidence)")
+                    help="s3tap-blob: the reset is the first interval longer than this (at least 500) inside the "
+                         "capture; a gap alone is no proof, so it needs --first-effect-frame (black boot frames "
+                         "after it) and --boot-gap-ms")
     si.add_argument("--image-sha256")
     si.add_argument("--settings", help="JSON object describing the device settings of the recording")
     si.add_argument("--origin", help="name the frame-counter origin (both sides must name the same origin to pair); "
                                      "needs --origin-evidence")
     si.add_argument("--first-effect-frame", type=int, default=0,
-                    help="tap stream: wire frame number of the origin (e.g. 1 after one boot frame); needs "
-                         "--origin-evidence, and the recording must show black boot frames followed by --boot-gap-ms")
+                    help="tap-stream, s3tap-blob: frame number of the origin counted from the reset (e.g. 1 after "
+                         "one boot frame); the recording must show black boot frames followed by --boot-gap-ms")
     si.add_argument("--boot-gap-ms", type=float, default=500.0,
                     help="silence required after the claimed boot frames (at least 500)")
     si.add_argument("--origin-evidence", required=True,
@@ -411,7 +416,9 @@ def main(argv=None):
                                          order=args.order or "GRB", channel=args.channel,
                                          quiet_before_ms=args.quiet_before_ms, after_gap_ms=args.after_gap_ms,
                                          image_sha256=args.image_sha256, settings=settings,
-                                         origin_evidence=args.origin_evidence, **options)
+                                         origin_evidence=args.origin_evidence,
+                                         first_effect_frame=args.first_effect_frame, boot_gap_ms=args.boot_gap_ms,
+                                         **options)
             else:
                 options = dict(origin=args.origin) if args.origin else {}
                 doc = si.from_run_whole(args.path, channel=args.channel, label=args.label, leds=args.leds,

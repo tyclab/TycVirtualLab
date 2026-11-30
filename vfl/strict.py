@@ -11,11 +11,12 @@ every frame it excludes that both sides hold is listed with its difference count
 Verdict order: a pairing that is not valid (no exact renderer clock for time pairing; no common origin with
 evidence, a counter not proven complete, or a boot-frame claim the side does not show, for frame pairing) gives
 INCOMPLETE whatever the bytes say. Then INPUT-MISMATCH (bytes from different inputs say nothing about the
-implementation), DIFFERENT (a frame differs whose inputs are all known equal), INCOMPLETE (differences only in frames
-whose inputs are not known equal, frames not compared, inputs not observed, inputs read that nobody recorded, rows the
-telemetry join dropped), UNINFORMATIVE, EXACT.
-Exit codes: EXACT 0, DIFFERENT 1, INCOMPLETE 2, INPUT-MISMATCH 3, UNINFORMATIVE 4; 5 = EXACT whose controls did not
-fail as required (an EXACT without working controls is not evidence).
+implementation), DIFFERENT (a frame differs whose every input is recorded on both sides and equal, or shown unread),
+DIFFERENT-INPUTS-UNRECORDED (bytes differ, but in every differing frame some input is recorded by neither side and
+not shown unread), INCOMPLETE (differences only in frames with an input recorded on one side only or read and
+recorded by neither, frames not compared, inputs not observed, rows the telemetry join dropped), UNINFORMATIVE, EXACT.
+Exit codes: EXACT 0, DIFFERENT 1, INCOMPLETE 2, INPUT-MISMATCH 3, UNINFORMATIVE 4, DIFFERENT-INPUTS-UNRECORDED 6;
+5 = EXACT whose controls did not fail as required (an EXACT without working controls is not evidence).
 """
 
 from __future__ import annotations
@@ -28,7 +29,8 @@ from collections import Counter
 from .model import LabError, choice, integer, mapping, require
 
 SCHEMA = "vfl.strict-frames.v1"
-VERDICT_EXIT = {"EXACT": 0, "DIFFERENT": 1, "INCOMPLETE": 2, "INPUT-MISMATCH": 3, "UNINFORMATIVE": 4}
+VERDICT_EXIT = {"EXACT": 0, "DIFFERENT": 1, "INCOMPLETE": 2, "INPUT-MISMATCH": 3, "UNINFORMATIVE": 4,
+                "DIFFERENT-INPUTS-UNRECORDED": 6}
 CONTROLS_NOT_FAILED_EXIT = 5
 TIME_SOURCES = {"injected", "telemetry", "recorder", "none"}
 KINDS = {"oracle", "port-host", "chip", "emulator", "prediction"}
@@ -160,9 +162,13 @@ def _byte_diffs(x, y, order, label):
 def _boot_problems(doc, side):
     """A side whose counter starts after ``source.first_effect_frame`` N boot frames must show the claim: a boot
     record of N black frames followed by a gap of at least MIN_GAP_MS, rows for wire frames 0..N-1 that are black,
-    every row numbered wire_frame - N, and (where the rows carry start times) the gap itself."""
+    every row numbered wire_frame - N, and (where the rows carry start times) the gap itself. Rows that carry
+    ``wire_frame`` must be numbered wire_frame - N whatever N is, also N = 0."""
     n = doc["source"].get("first_effect_frame") or 0
+    rows = {f["wire_frame"]: f for f in doc["frames"] if "wire_frame" in f}
     if not n:
+        if any(f["frame"] != f["wire_frame"] for f in rows.values()):
+            return [f"{side} rows are not numbered wire_frame - 0, the 0 boot frame(s) its source records"]
         return []
     why = []
     boot = doc["source"].get("boot_frames")
@@ -173,7 +179,6 @@ def _boot_problems(doc, side):
         if not all(isinstance(v, (int, float)) and v >= MIN_GAP_MS for v in (gap, floor)) or gap < floor:
             why.append(f"source.boot_frames gap {gap!r} ms / required {floor!r} ms is under the {MIN_GAP_MS} ms floor "
                        f"or under its own requirement")
-    rows = {f["wire_frame"]: f for f in doc["frames"] if "wire_frame" in f}
     if any(j not in rows or any(bytes.fromhex(rows[j]["rgb"])) for j in range(n)):
         why.append(f"wire frames 0..{n - 1} are not all present and black")
     if not rows or any(f["frame"] != f["wire_frame"] - n for f in rows.values()):
@@ -284,7 +289,8 @@ def _compare(left, right, *, pairing="time", window=None, max_listed=None):
     for k in paired:
         a, b = li[k], ri[k]
         label = _label(a, k)
-        unknown = []  # inputs of this frame not known equal on both sides
+        unknown = []  # inputs recorded on one side only (not shown unread), or read and recorded by neither
+        unrecorded = []  # inputs recorded by neither side and not shown unread
         for name in INPUTS:
             if name in ("millis", "now") and pairing == "time":
                 continue  # part of the key: equal by construction
@@ -303,6 +309,8 @@ def _compare(left, right, *, pairing="time", window=None, max_listed=None):
             elif any(n > 0 for n in known):
                 unrecorded_reads[name] = unrecorded_reads.get(name, 0) + 1
                 unknown.append(name)
+            elif not known:
+                unrecorded.append(name)
         if frame_input:
             if "frame" in a and "frame" in b:
                 if a["frame"] != b["frame"]:
@@ -319,7 +327,7 @@ def _compare(left, right, *, pairing="time", window=None, max_listed=None):
         if frame_diffs:
             diffs.extend(frame_diffs)
             per_frame.append(dict(frame=label, bytes=len(frame_diffs), leds=len({d["led"] for d in frame_diffs}),
-                                  inputs_unknown=unknown))
+                                  inputs_unknown=unknown, inputs_unrecorded=unrecorded))
     for name, n in sorted(unobserved.items()):
         coverage.append(f"input {name} recorded on one side only and not shown unread in {n} frame(s)")
     for name, n in sorted(unrecorded_reads.items()):
@@ -327,8 +335,14 @@ def _compare(left, right, *, pairing="time", window=None, max_listed=None):
     unknown_diff = [p["frame"] for p in per_frame if p["inputs_unknown"]]
     if unknown_diff:
         coverage.append(f"{len(unknown_diff)} differing frame(s) whose inputs are not known equal (recorded on one "
-                        f"side only, or read and recorded by neither): {unknown_diff[:20]}"
-                        + (f" and {len(unknown_diff) - 20} more" if len(unknown_diff) > 20 else ""))
+                        f"side only, or read and recorded by neither): {_some(unknown_diff)}")
+    # A frame with an input known on one side only is counted above; the rest may still lack an input entirely.
+    unrecorded_diff = [p["frame"] for p in per_frame if p["inputs_unrecorded"] and not p["inputs_unknown"]]
+    clean_diff = [p for p in per_frame if not p["inputs_unknown"] and not p["inputs_unrecorded"]]
+    if unrecorded_diff:
+        names = sorted({n for p in per_frame for n in p["inputs_unrecorded"]}, key=INPUTS.index)
+        coverage.append(f"{len(unrecorded_diff)} differing frame(s) whose inputs {', '.join(names)} are recorded by "
+                        f"neither side and not shown unread: {_some(unrecorded_diff)}")
     informative = len(lit["left"]) >= 2 and len(lit["right"]) >= 2
 
     excluded = []
@@ -342,9 +356,11 @@ def _compare(left, right, *, pairing="time", window=None, max_listed=None):
         verdict = "INCOMPLETE"
     elif input_mismatches:
         verdict = "INPUT-MISMATCH"
-    elif len(per_frame) > len(unknown_diff):  # a frame differs whose inputs are all known equal
+    elif clean_diff:  # a frame differs whose every input is recorded and equal, or shown unread
         verdict = "DIFFERENT"
-    elif coverage:  # includes differences only in frames whose inputs are not known equal
+    elif unrecorded_diff:  # bytes differ, but some input of every such frame is recorded by nobody
+        verdict = "DIFFERENT-INPUTS-UNRECORDED"
+    elif coverage:  # includes differences only in frames with an input known on one side only
         verdict = "INCOMPLETE"
     elif not informative:
         verdict = "UNINFORMATIVE"
@@ -364,12 +380,16 @@ def _compare(left, right, *, pairing="time", window=None, max_listed=None):
                            and not (pairing == "time" and name in ("millis", "now"))],
         input_mismatches=input_mismatches, frame_counter_compared=frame_input,
         differing_frames=len(per_frame), differing_bytes=len(diffs), equal_frames=len(paired) - len(per_frame),
-        differing_frames_inputs_unknown=unknown_diff,
+        differing_frames_inputs_unknown=unknown_diff, differing_frames_inputs_unrecorded=unrecorded_diff,
         excluded_by_window=excluded, excluded_by_window_one_side=excluded_one_side,
         excluded_differing_frames=sum(1 for e in excluded if e["differing_bytes"]),
         distinct_lit_frames={"left": len(lit["left"]), "right": len(lit["right"])}, informative=informative,
         per_frame=per_frame, differences=listed, differences_listed=len(listed),
         rule="pairs by equal recorded keys only; no offset, shift or fit; every differing byte is listed")
+
+
+def _some(labels, n=20):
+    return f"{labels[:n]}" + (f" and {len(labels) - n} more" if len(labels) > n else "")
 
 
 def side_digest(doc):
@@ -444,11 +464,13 @@ def _rerender_problems(original, wrong):
 def rerender_control(left, right, wrong, *, pairing, window=None):
     """Compare with one side replaced by the same renderer run on a declared wrong input (``source.wrong_input``).
 
-    The control counts only when it is verified (see ``_rerender_problems``) and only on frames that carry the
-    declared change: for a wrong clock, frames rendered with a clock other than the replaced side's; for a wrong
-    history, frames rendered at the replaced side's clock (a frame rendered at another time may be a relabel of a
-    neighbour, which shows a clock dependence, not a history dependence). A change of an undeclared input refuses the
-    control. It fails as required when, on the counted frames, the declared input's mismatches or the differing
+    The control counts only when it is verified (see ``_rerender_problems``) and its declared kind matches what the
+    sides show changed: a frame offset only for a wrong history; a rendered clock other than the replaced side's only
+    for a wrong clock (so a history render whose frames were drawn at a neighbour's time, a relabel in effect, is
+    refused); a wrong rng or audio only when that input is recorded on both sides. It counts only frames that carry
+    the declared change: for a wrong clock, frames rendered with another clock; for rng or audio, frames whose value
+    differs; for a history, every frame with a clock on the replaced side. A change of an undeclared input refuses
+    the control. It fails as required when, on the counted frames, the declared input's mismatches or the differing
     bytes grow; ``dependence_changed_frames`` counts the counted frames whose bytes changed against the replaced
     side."""
     validate(wrong)
@@ -460,12 +482,25 @@ def rerender_control(left, right, wrong, *, pairing, window=None):
     wi, _, _ = _tables(wrong, "wrong", pairing, rule)
     common = set(oi) & set(wi)
     kind = w["input"] if w is not None else None
+    if w is not None:
+        offset = wrong["source"].get("frame_offset", 0) or w.get("frame_offset", 0)
+        if offset and kind != "history":
+            problems.append(f"frame offset {offset}: only a wrong history relabels frames, not a wrong {kind}")
+        moved = sum(1 for k in common if _rendered_clock(wi[k]) != _clock(oi[k]))
+        if moved and kind != "clock":
+            problems.append(f"{moved} compared frame(s) were rendered with a clock other than the replaced side's: "
+                            f"only a wrong clock may change it, not a wrong {kind}")
+        if kind in ("rng", "audio") and not (kind in wrong.get("inputs", []) and kind in original.get("inputs", [])):
+            problems.append(f"input {kind} is not recorded on both sides: a wrong {kind} is not shown")
     if kind == "clock":
         counted = {k for k in common if _rendered_clock(wi[k]) != _clock(oi[k])}
         rule_text = "frames rendered with a clock other than the replaced side's"
     elif kind == "history":
-        counted = {k for k in common if None not in _clock(oi[k]) and _rendered_clock(wi[k]) == _clock(oi[k])}
-        rule_text = "frames rendered at the replaced side's clock"
+        counted = {k for k in common if None not in _clock(oi[k])}
+        rule_text = "frames with a clock on the replaced side, all rendered at that clock"
+    elif kind in ("rng", "audio"):
+        counted = {k for k in common if kind in wi[k] and kind in oi[k] and wi[k][kind] != oi[k][kind]}
+        rule_text = f"frames whose {kind} differs from the replaced side's"
     else:
         counted = set(common)
         rule_text = "every compared frame"

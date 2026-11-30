@@ -370,16 +370,22 @@ S3TAP_BUFFER_SAMPLES = 32000     # one 4 ms DMA buffer; a SYNC record follows ea
 
 def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_ms=QUIET_BEFORE_MS, after_gap_ms=None,
                     image_sha256=None, settings=None, origin="first frame on the wire after the device reset",
-                    origin_evidence=None):
+                    origin_evidence=None, first_effect_frame=0, boot_gap_ms=BOOT_GAP_MS):
     """An S3 tap PSRAM capture, numbered on the capture's per-channel frame counter from the origin.
 
-    Origin: the first frame, proven by ``quiet_before_ms`` of capture before it with no DMA buffer lost in that
-    quiet time; or, with ``after_gap_ms`` (a reset inside the capture, which needs evidence), the first frame after
-    the first longer interval, proven only if no buffer was lost inside that interval. The counter is complete when
-    the origin is proven, the counter is contiguous, no frame was rejected, and no buffer was lost in the span.
-    ``origin_evidence`` is always required; ``quiet_before_ms`` (never under MIN_GAP_MS) is recorded in the side."""
+    The reset is the start of the capture, proven by ``quiet_before_ms`` of capture before the first frame with no
+    DMA buffer lost in that quiet time; or, with ``after_gap_ms``, a reset inside the capture at the first longer
+    interval, with no buffer lost inside it. A gap alone never proves a reset inside a capture (stalls of up to
+    828 ms were recorded), so that path also needs the boot frames shown, as a tap-stream boot claim does:
+    ``first_effect_frame`` N >= 1 frames after the reset verified and black, then at least ``boot_gap_ms`` before
+    frame N. Rows keep ``wire_frame`` (frames since the reset); the key ``frame`` is ``wire_frame - N``. Both gaps
+    and ``quiet_before_ms`` are never under MIN_GAP_MS. The counter is complete when the origin is proven, the
+    counter is contiguous, no frame was rejected, and no buffer was lost in the span. ``origin_evidence`` is always
+    required."""
     origin_evidence = _evidence(origin_evidence, "an S3 tap import")
     quiet_before_ms = _floor(quiet_before_ms, "the quiet before the origin (--quiet-before-ms)")
+    boot_gap_ms = _floor(boot_gap_ms, "the boot gap (--boot-gap-ms)")
+    require(type(first_effect_frame) is int and first_effect_frame >= 0, "first_effect_frame must be >= 0")
     recs = parse_s3tap_blob(blob)
     frames = [r for r in recs if r["kind"] == 1 and r["ch"] == channel]
     syncs = sorted((r for r in recs if r["kind"] == 2 and r["ch"] == channel), key=lambda r: r["a"])
@@ -406,6 +412,10 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
         first = 0
         rule = f"first frame, after {quiet_ms:.1f} ms of capture without frames; buffers lost in that time: {quiet_lost}"
     else:
+        after_gap_ms = _floor(after_gap_ms, "the reset gap (--after-gap-ms)")
+        require(first_effect_frame >= 1,
+                "a gap alone does not prove a reset inside the capture (stalls of up to 828 ms were recorded): show "
+                "the black boot frames after it with --first-effect-frame N and the silence after them (--boot-gap-ms)")
         gap = next((i for i, v in enumerate(intervals) if v > after_gap_ms), None)
         require(gap is not None, f"no interval above {after_gap_ms} ms in the capture")
         gap_lost = lost_between(frames[gap]["a"], frames[gap + 1]["a"])
@@ -413,21 +423,34 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
         first = gap + 1
         rule = (f"first frame after the first interval above {after_gap_ms} ms ({intervals[gap]:.1f} ms after frame "
                 f"{gap}); buffers lost inside that interval: {gap_lost}")
+    n, boot = first_effect_frame, None
+    if n:
+        verified = {id(r) for r in good}
+        shown = frames[first:first + n]
+        require(len(shown) == n and all(id(r) in verified and not any(r["pl"]) for r in shown),
+                f"frames {first}..{first + n - 1} after the reset are not all verified and black: the boot frames are "
+                f"not shown")
+        require(len(frames) > first + n, "no frame after the claimed boot frames")
+        boot_gap = intervals[first + n - 1]
+        require(boot_gap >= boot_gap_ms, f"frame {first + n} follows the last boot frame after {boot_gap:.1f} ms, "
+                                         f"under the {boot_gap_ms} ms boot gap")
+        boot = dict(frames=n, black=True, gap_ms=round(boot_gap, 3), boot_gap_ms=boot_gap_ms)
     n0 = frames[first]["n"]
     span = frames[first:]
     contiguous = all(b["n"] == a["n"] + 1 for a, b in zip(span, span[1:]))
     rejected = sum(1 for r in span if r not in good)
     buffers_lost = lost_between(span[0]["a"], span[-1]["a"])
     complete = bool(origin_ok and contiguous and rejected == 0 and buffers_lost == 0)
-    rows = [dict(frame=r["n"] - n0, rgb=r["pl"].hex(), recorder_us=int(r["a"] / S3TAP_SAMPLES_PER_US))
-            for r in good if r["n"] >= n0]
+    rows = [dict(frame=r["n"] - n0 - n, wire_frame=r["n"] - n0, rgb=r["pl"].hex(),
+                 recorder_us=int(r["a"] / S3TAP_SAMPLES_PER_US)) for r in good if r["n"] >= n0]
     med = sorted(intervals[first:])[len(intervals[first:]) // 2] if intervals[first:] else 0
     doc = dict(schema=SCHEMA, leds=leds, order=order, inputs=[],
                source=dict(kind="chip", label=label, image_sha256=image_sha256, settings=settings or {}, transforms=[],
                            recorder="S3 tap PSRAM capture, per-frame CRC-32, SYNC lost-buffer counter",
                            frames=len(frames), rejected_frames_in_span=rejected, frames_before_origin=first,
                            counter_contiguous=contiguous, buffers_lost_in_span=buffers_lost, origin_proven=origin_ok,
-                           origin_rule=rule, quiet_before_ms=quiet_before_ms, median_period_ms=med,
+                           origin_rule=rule, quiet_before_ms=quiet_before_ms, first_effect_frame=n,
+                           boot_frames=boot, median_period_ms=med,
                            long_intervals=[[i, round(v, 3)] for i, v in enumerate(intervals) if med and v > 1.5 * med][:20]),
                time=dict(source="recorder", exact=False, units="recorder sample clock; not the renderer's clock"),
                frame_counter=dict(origin=origin, complete=complete, evidence=origin_evidence,
