@@ -114,7 +114,16 @@ struct UsermodManager {
   static bool getUMData(um_data_t **data,int) {++tyc_audio_reads;*data=&tyc_audio;return true;}
 };
 inline um_data_t* simulateSound(uint8_t) {throw std::runtime_error("implicit simulated sound is disabled");}
-struct Usermod {virtual void setup(){};virtual void loop(){};virtual uint16_t getId(){return 0;};virtual ~Usermod()=default;};
+// Inert stand-ins for the usermod's JSON info row (WLED addToJsonInfo); the host never calls it.
+#define F(x) (x)
+struct JsonArray {template<class T> void add(const T&) {}};
+struct JsonObject {
+  JsonObject operator[](const char*) const {return {};}
+  bool isNull() const {return true;}
+  JsonObject createNestedObject(const char*) {return {};}
+  JsonArray createNestedArray(const char*) {return {};}
+};
+struct Usermod {virtual void setup(){};virtual void loop(){};virtual void addToJsonInfo(JsonObject&){};virtual uint16_t getId(){return 0;};virtual ~Usermod()=default;};
 #define SEGMENT tyc_segment
 #define SEGENV tyc_segment
 #define SEGPALETTE tyc_palette
