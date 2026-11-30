@@ -250,6 +250,81 @@ def from_tap_stream(buf, *, leds, label, order="GRB", channel=0, quiet_before_ms
     return validate(doc)
 
 
+# ---------------------------------------------------------------- S3 tap capture blob (PSRAM capture)
+
+def parse_s3tap_blob(blob):
+    """Records of an S3 tap capture blob: 40-byte header u8 kind, u8 ch, u16 len, u32 n, u64 a, u64 b, u32 c, u32 d,
+    u32 e, u32 f, then the payload padded to 4 bytes. kind 0 HDR, 1 FRAME (n per-channel counter, a sample index of
+    the first high sample at 8 MHz, c CRC-32 of the payload), 2 SYNC (c lost buffers so far), 5 END."""
+    recs, i = [], 0
+    while i + 40 <= len(blob):
+        kind, ch, ln, n, a, b, c, d, e, f = struct.unpack_from("<BBHIQQIIII", blob, i)
+        recs.append(dict(kind=kind, ch=ch, n=n, a=a, b=b, c=c, d=d, e=e, f=f, pl=bytes(blob[i + 40:i + 40 + ln])))
+        i += 40 + ((ln + 3) & ~3)
+    require(i == len(blob), "capture blob does not end on a record boundary")
+    return recs
+
+
+def _hdr_value(rec, key):
+    for part in rec["pl"].decode(errors="replace").split():
+        k, _, v = part.partition("=")
+        if k == key:
+            return int(v)
+    return None
+
+
+def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_ms=500.0, after_gap_ms=None,
+                    image_sha256=None, settings=None, origin="first frame on the wire after the device reset",
+                    origin_evidence=None):
+    """An S3 tap PSRAM capture. Frames are numbered on the capture's per-channel frame counter from the origin:
+    the first frame, proven by ``quiet_before_ms`` of capture before it, or with ``after_gap_ms`` the first frame
+    after the first longer interval (a reset observed inside the capture). The counter is complete when no buffer
+    was lost inside the numbered span and the frame counter is contiguous there."""
+    recs = parse_s3tap_blob(blob)
+    frames = [r for r in recs if r["kind"] == 1 and r["ch"] == channel]
+    syncs = [r for r in recs if r["kind"] == 2 and r["ch"] == channel]
+    hdr = next((r for r in recs if r["kind"] == 0), None)
+    require(frames and syncs and hdr, "capture lacks frames, SYNC records or its header")
+    good = [r for r in frames if len(r["pl"]) == 3 * leds and zlib.crc32(r["pl"]) == r["c"]]
+    rejected = len(frames) - len(good)
+    times = [r["a"] / 8.0 for r in frames]  # sample index at 8 MHz -> microseconds
+    intervals = [(b - a) / 1000 for a, b in zip(times, times[1:])]
+    if after_gap_ms is None:
+        start_samples = _hdr_value(hdr, f"tot{channel}")
+        require(start_samples is not None, "capture header lacks the sample count at its start")
+        quiet_ms = (frames[0]["a"] - start_samples) / 8000.0
+        origin_ok = quiet_ms >= quiet_before_ms
+        first = 0
+        rule = f"first frame, after {quiet_ms:.1f} ms of capture without frames"
+    else:
+        gap = next((i for i, v in enumerate(intervals) if v > after_gap_ms), None)
+        require(gap is not None, f"no interval above {after_gap_ms} ms in the capture")
+        first, origin_ok = gap + 1, True
+        rule = f"first frame after the first interval above {after_gap_ms} ms ({intervals[gap]:.1f} ms after frame {gap})"
+    n0 = frames[first]["n"]
+    span = [r for r in frames[first:]]
+    contiguous = all(b["n"] == a["n"] + 1 for a, b in zip(span, span[1:]))
+    lo, hi = span[0]["a"], span[-1]["a"]
+    lost = [r["c"] for r in syncs if lo <= r["a"] <= hi + 32000]
+    buffers_lost = (max(lost) - min(lost)) if lost else None
+    complete = bool(origin_ok and contiguous and buffers_lost == 0)
+    rows = [dict(frame=r["n"] - n0, rgb=r["pl"].hex(), recorder_us=int(r["a"] / 8)) for r in good if r["n"] >= n0]
+    med = sorted(intervals[first:])[len(intervals[first:]) // 2] if intervals[first:] else 0
+    doc = dict(schema=SCHEMA, leds=leds, order=order, inputs=[],
+               source=dict(kind="chip", label=label, image_sha256=image_sha256, settings=settings or {}, transforms=[],
+                           recorder="S3 tap PSRAM capture, per-frame CRC-32, SYNC lost-buffer counter",
+                           frames=len(frames), rejected_frames=rejected, frames_before_origin=first,
+                           counter_contiguous=contiguous, buffers_lost_in_span=buffers_lost, origin_rule=rule,
+                           median_period_ms=med,
+                           long_intervals=[[i, round(v, 3)] for i, v in enumerate(intervals) if med and v > 1.5 * med][:20]),
+               time=dict(source="recorder", exact=False, units="recorder sample clock; not the renderer's clock"),
+               frame_counter=dict(origin=origin, complete=complete, evidence=origin_evidence,
+                                  note="capture frame counter from the origin; complete = origin proven, counter "
+                                       "contiguous, no buffer lost in the span"),
+               frames=rows)
+    return validate(doc)
+
+
 # ---------------------------------------------------------------- Exoy run_whole (QEMU) wire records
 
 def from_run_whole(run, *, channel, label, leds=480, origin="first-transmission"):

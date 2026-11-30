@@ -96,7 +96,7 @@ def parser():
     s.add_argument("--diffs", help="write every differing byte as TSV: frame, led, channel, left, right")
     s.add_argument("--out", help="write the JSON report")
     si = sub.add_parser("strict-import", help="convert a capture or recording into a vfl.strict-frames.v1 side")
-    si.add_argument("kind", choices=["capture", "tap-stream", "run-whole"])
+    si.add_argument("kind", choices=["capture", "tap-stream", "s3tap-blob", "run-whole"])
     si.add_argument("--telemetry", help="tap-stream: the device UART log with LFT1 frame records to join by show index")
     si.add_argument("path", help="capture.json, tap .raw recording, or run_whole folder")
     si.add_argument("--label", required=True)
@@ -109,6 +109,8 @@ def parser():
     si.add_argument("--channel", type=int, default=0)
     si.add_argument("--quiet-before-ms", type=float, default=500.0,
                     help="tap stream: recording time without frames required before the first frame (origin proof)")
+    si.add_argument("--after-gap-ms", type=float,
+                    help="s3tap-blob: origin = first frame after the first longer interval (a reset inside the capture)")
     si.add_argument("--image-sha256")
     si.add_argument("--settings", help="JSON object describing the device settings of the recording")
     si.add_argument("--origin", help="name the frame-counter origin (both sides must name the same origin to pair)")
@@ -345,8 +347,16 @@ def main(argv=None):
                     records, bad = parse(Path(args.telemetry).read_bytes())
                     doc = join(doc, records)
                     doc["source"]["telemetry"]["crc_failures"] = bad
+            elif args.kind == "s3tap-blob":
+                doc = si.from_s3tap_blob(Path(args.path).read_bytes(), leds=args.leds, label=args.label,
+                                         order=args.order or "GRB", channel=args.channel,
+                                         quiet_before_ms=args.quiet_before_ms, after_gap_ms=args.after_gap_ms,
+                                         image_sha256=args.image_sha256, settings=settings,
+                                         origin=args.origin or "first frame on the wire after the device reset",
+                                         origin_evidence=args.origin_evidence)
             else:
-                doc = si.from_run_whole(args.path, channel=args.channel, label=args.label, leds=args.leds)
+                doc = si.from_run_whole(args.path, channel=args.channel, label=args.label, leds=args.leds,
+                                        origin=args.origin or "first-transmission")
             target = private_path(args.out)
             if target.exists():
                 raise LabError("output already exists; choose a fresh path")

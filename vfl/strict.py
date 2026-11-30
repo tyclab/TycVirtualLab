@@ -205,6 +205,8 @@ def compare(left, right, *, pairing="time", window=None, max_listed=None):
         right=dict(source=right["source"], time=right["time"], frame_counter=right.get("frame_counter"),
                    sha256=side_digest(right)),
         pairs=len(paired), unpaired=unpaired, incomplete_reasons=reasons,
+        unrecorded_inputs=[name for name in INPUTS if name not in declared["left"] and name not in declared["right"]
+                           and not (pairing == "time" and name in ("millis", "now"))],
         input_mismatches=input_mismatches,
         differing_frames=len(per_frame), differing_bytes=len(diffs),
         equal_frames=len(paired) - len(per_frame),
