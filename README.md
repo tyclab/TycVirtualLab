@@ -63,6 +63,11 @@ The GLORB image still differs from the chip. This does not change the public
 `glorb-audio` command's PCM routine boundary or add a PDM input capability.
 
 See [device details](docs/devices.md) and the [measured audio workflow](docs/calibration.md).
+
+`tycvl strict` compares an oracle, a port host build and chip recordings frame by frame under the same
+recorded inputs: pairing only by recorded clock values or by frame counter from a named origin, never by a fitted
+offset; every differing byte listed; planted-fault and wrong-input controls that must fail. See
+[strict comparison](docs/strict.md).
 All commands can also be invoked as `python3 -m vfl` from a checkout.
 
 ## Framework quick start
