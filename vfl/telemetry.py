@@ -38,10 +38,14 @@ from .strict import validate
 from .strict_import import _crc16
 
 MAGIC = b"LFT1"
-# Join tolerance: the device's show time (esp_timer, just before the bus starts) and the recorder's frame-start edge
-# differ by the bus start latency, which varies from frame to frame by the render-time jitter; 300 us is above the
-# measured start-to-start jitter of the bench recordings (well under 100 us) and far below one frame (16-26 ms).
+# Join tolerance, NOT MEASURED: the device's show time (esp_timer, just before the bus starts) and the recorder's
+# frame-start edge differ by the device-to-wire latency (bus start after show_us), whose frame-to-frame variation has
+# not been measured on any device that writes LFT1 records. 300 us is an assumption: above the recorder's own
+# start-to-start jitter seen on the bench recordings without telemetry (well under 100 us) and far below one frame
+# (16-26 ms). Every joined side records the value; measure the latency before relying on a join at this tolerance.
 JOIN_TOLERANCE_US = 300
+JOIN_TOLERANCE_NOTE = ("assumed, not measured: device-to-wire latency variation (show_us to the recorder's frame "
+                       "start) on a telemetry image")
 
 
 def parse(buf):
@@ -137,7 +141,8 @@ def join(chip_side, records, *, tolerance_us=JOIN_TOLERANCE_US):
     A row takes the record whose ``show_index`` equals its ``wire_frame`` (the wire number from the reset, also when
     the side's ``frame`` key starts later). The join is accepted only if, for every pair of consecutive wire frames,
     the device's show interval (show_us) and the recorder's frame-start interval (start_us) agree within
-    ``tolerance_us``: a check of the one-to-one mapping, with nothing chosen to make it agree. The check detects a
+    ``tolerance_us`` (recorded in the side; the default is not measured, see JOIN_TOLERANCE_US): a check of the
+    one-to-one mapping, with nothing chosen to make it agree. The check detects a
     shifted mapping only where intervals vary (a boot stall, a slow frame). A row without a record is dropped and
     counted. A frame whose millis() moved during the render keeps ``now`` but gets no ``millis``: it cannot pair by
     time and the comparator counts it as unkeyed.
@@ -190,6 +195,9 @@ def join(chip_side, records, *, tolerance_us=JOIN_TOLERANCE_US):
                source=dict(chip_side["source"], telemetry=dict(records=len(k1), joined=len(frames),
                                                                 rows_without_record=without_record,
                                                                 intervals_checked=checked,
+                                                                tolerance_us=tolerance_us,
+                                                                tolerance=JOIN_TOLERANCE_NOTE
+                                                                if tolerance_us == JOIN_TOLERANCE_US else "supplied",
                                                                 ambiguous_millis_frames=ambiguous,
                                                                 dropped_by_device=sum(r["dropped"] for r in k1))))
     return validate(doc)

@@ -1,12 +1,19 @@
+import contextlib
 import copy
+import io
+import json
 import struct
+import tempfile
 import unittest
 import zlib
+from pathlib import Path
 
 from vfl import telemetry
+from vfl.cli import main
 from vfl.model import LabError
-from vfl.strict import compare, controls, exit_code, lines, planted_ok, validate
-from vfl.strict_import import (_crc16, _fade_video, from_capture, from_s3tap_blob, from_tap_stream, outstage)
+from vfl.strict import MIN_GAP_MS, compare, controls, exit_code, lines, planted_ok, validate
+from vfl.strict_import import (_crc16, _fade_video, from_capture, from_run_whole, from_s3tap_blob, from_tap_stream,
+                               outstage)
 
 EVIDENCE = "test fixture: frame i is renderer call i"
 
@@ -17,7 +24,10 @@ def side(kind="oracle", frames=None, *, time_source="injected", exact=True, orig
         frames = [dict(frame=i, millis=24 * i, now=24 * i, rgb=bytes([i % 7 + 1, 0, 3, 0, i % 5, 1]).hex())
                   for i in range(8)]
     return dict(schema="vfl.strict-frames.v1", leds=leds, order=order, inputs=list(inputs),
-                source=dict(kind=kind, label=kind, backend=kind), time=dict(source=time_source, exact=exact),
+                source=dict(kind=kind, label=kind, backend=kind, execution_kind="test", profile_sha256="profile",
+                            bus="mapped", transforms=[], input_sha256="input-correct",
+                            capture_sha256=f"capture-{kind}"),
+                time=dict(source=time_source, exact=exact),
                 frame_counter=dict(origin=origin, complete=complete, evidence=EVIDENCE), frames=frames)
 
 
@@ -182,6 +192,64 @@ class CompareTests(unittest.TestCase):
         self.assertIn("inputs recorded by neither side: millis, now, rng, audio", lines(r))
 
 
+class PrecedenceTests(unittest.TestCase):
+    def test_difference_with_an_input_recorded_on_one_side_only_is_incomplete(self):
+        left = side(inputs=["millis", "now"])
+        r = compare(left, flip(chip(), 3, 0), pairing="frame")
+        self.assertEqual((r["verdict"], r["exit"]), ("INCOMPLETE", 2))
+        self.assertEqual(r["differing_frames_inputs_unknown"], [3])
+        self.assertEqual(r["per_frame"], [dict(frame=3, bytes=1, leds=1, inputs_unknown=["millis", "now"])])
+        self.assertTrue(any("differing frame(s) whose inputs are not known equal" in x and "[3]" in x
+                            for x in r["incomplete_reasons"]))
+
+    def test_difference_with_every_input_known_equal_is_different(self):
+        left = side(inputs=["millis", "now"])
+        left["frames"][5]["reads"] = {"clock": 0}  # this frame shows it read no clock
+        r = compare(left, flip(flip(chip(), 3, 0), 5, 0), pairing="frame")
+        self.assertEqual(r["verdict"], "DIFFERENT")
+        self.assertEqual(r["differing_frames_inputs_unknown"], [3])
+
+    def test_unrecorded_read_in_a_differing_frame_is_incomplete(self):
+        left = side()
+        for f in left["frames"]:
+            f["reads"] = {"rng": 3}
+        r = compare(left, flip(side("port-host"), 2, 0), pairing="frame")
+        self.assertEqual((r["verdict"], r["differing_frames_inputs_unknown"]), ("INCOMPLETE", [2]))
+
+
+class FrameCounterUnderTimePairingTests(unittest.TestCase):
+    def test_counters_of_a_common_complete_origin_are_an_input(self):
+        right = side("port-host")
+        for f in right["frames"]:
+            f["frame"] += 1  # same clock values, other call numbers
+        r = compare(side(), right)
+        self.assertEqual(r["verdict"], "INPUT-MISMATCH")
+        self.assertTrue(r["frame_counter_compared"])
+        self.assertEqual(r["input_mismatches"][0], dict(frame=0, input="frame", left=0, right=1))
+        self.assertEqual(len(r["input_mismatches"]), 8)
+
+    def test_counters_without_a_common_complete_origin_are_not_compared(self):
+        for kw in (dict(origin="another origin"), dict(complete=False)):
+            right = side("port-host", **kw)
+            for f in right["frames"]:
+                f["frame"] += 1
+            r = compare(side(), right)
+            self.assertFalse(r["frame_counter_compared"])
+            self.assertEqual(r["verdict"], "EXACT")
+
+
+class TelemetryCoverageTests(unittest.TestCase):
+    def test_rows_without_a_telemetry_record_block_exact(self):
+        left = side()
+        left["source"]["telemetry"] = dict(rows_without_record=2)
+        r = compare(left, side("port-host"))
+        self.assertEqual(r["verdict"], "INCOMPLETE")
+        self.assertTrue(any("left has 2 recorded frame(s) without a telemetry record" in x
+                            for x in r["incomplete_reasons"]))
+        left["source"]["telemetry"]["rows_without_record"] = 0
+        self.assertEqual(compare(left, side("port-host"))["verdict"], "EXACT")
+
+
 class WindowTests(unittest.TestCase):
     def test_window_needs_a_reason(self):
         with self.assertRaisesRegex(LabError, "reason"):
@@ -211,10 +279,17 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(r["excluded_by_window_one_side"], {"left": 1, "right": 0})
 
 
-def rerendered(doc, *, input="clock", change="clock +1 ms", replaces="right", backend=None):
+def rerendered(doc, *, input="clock", change="clock +7 ms", replaces="right", backend=None, late_ms=None):
+    """A separate render of ``doc``'s renderer on a wrong input: other input and capture digests; a wrong clock is
+    rendered ``late_ms`` (default 7) after its key, any other input at its key time."""
     doc = copy.deepcopy(doc)
     doc["source"] = dict(doc["source"], label=doc["source"]["label"] + " wrong", backend=backend or doc["source"]["backend"],
+                         input_sha256="input-wrong-" + input, capture_sha256="capture-wrong-" + input,
                          wrong_input=dict(input=input, change=change, replaces=replaces))
+    late = (7 if input == "clock" else 0) if late_ms is None else late_ms
+    for f in doc["frames"]:
+        if "millis" in f:
+            f["rendered_ms"] = f["millis"] + late
     return doc
 
 
@@ -263,21 +338,117 @@ class ControlTests(unittest.TestCase):
         self.assertFalse(c["ok"])
 
     def test_wrong_input_control_respects_the_window(self):
-        wrong = rerendered(flip(chip(), 0, 0), input="history", change="one extra call")
+        wrong = rerendered(flip(side("port-host"), 0, 0), input="history", change="one extra call")
         window = dict(first=2, last=7, reason="boot transition, 2 frames")
-        c = controls(side(), chip(), pairing="frame", window=window, rerenders=[wrong])
+        c = controls(side(), side("port-host"), pairing="frame", window=window, rerenders=[wrong])
+        self.assertTrue(c["wrong_input"]["runs"][0]["valid"])
         self.assertFalse(c["wrong_input"]["failed_as_required"])
         self.assertEqual(c["wrong_input"]["runs"][0]["dependence_changed_frames"], 0)
 
     def test_unpaired_frames_alone_do_not_make_a_control_fail(self):
-        wrong = rerendered(chip())
+        wrong = rerendered(side("port-host"))
         del wrong["frames"][6:]
-        c = controls(side(), chip(), pairing="frame", rerenders=[wrong])
+        c = controls(side(), side("port-host"), pairing="frame", rerenders=[wrong])
+        self.assertTrue(c["wrong_input"]["runs"][0]["valid"])
         self.assertFalse(c["wrong_input"]["failed_as_required"])
 
     def test_rerender_must_come_from_the_same_renderer(self):
-        with self.assertRaisesRegex(LabError, "same renderer"):
-            controls(side(), side("port-host"), rerenders=[rerendered(side("port-host"), backend="other")])
+        c = controls(side(), side("port-host"), rerenders=[rerendered(side("port-host"), backend="other")])
+        run = c["wrong_input"]["runs"][0]
+        self.assertFalse(run["valid"] or run["failed_as_required"] or c["ok"])
+        self.assertTrue(any("source.backend" in x for x in run["problems"]))
+
+
+def refused(test, c, *needles):
+    """The single re-render control was refused, with every needle in its problems, and counts for nothing."""
+    run = c["wrong_input"]["runs"][0]
+    test.assertFalse(run["valid"])
+    test.assertFalse(run["failed_as_required"])
+    test.assertFalse(c["ok"])
+    test.assertEqual(c["independent_of"], [])
+    for needle in needles:
+        test.assertTrue(any(needle in x for x in run["problems"]), (needle, run["problems"]))
+
+
+class RerenderVerificationTests(unittest.TestCase):
+    """A re-render control counts only when it is shown to be a separate render of the same renderer and output
+    path on the declared wrong input, and nothing else."""
+
+    def test_rerender_without_a_declaration_is_refused(self):
+        wrong = rerendered(flip(side("port-host"), 5, 2, 3))
+        del wrong["source"]["wrong_input"]
+        refused(self, controls(side(), side("port-host"), rerenders=[wrong]), "declares no source.wrong_input")
+
+    def test_relabelled_capture_is_not_a_control(self):
+        cap = capture(6)
+        left = from_capture(cap, bus="mapped", kind="oracle", label="l", origin_evidence=EVIDENCE)
+        right = from_capture(capture(6, request="1" * 32), bus="mapped", kind="oracle", label="r",
+                             origin_evidence=EVIDENCE)
+        relabel = from_capture(cap, bus="mapped", kind="oracle", label="relabel", origin_evidence=EVIDENCE,
+                               frame_offset=1, wrong_input=dict(input="history", change="relabel", replaces="right"))
+        for pairing in ("time", "frame"):
+            refused(self, controls(left, right, pairing=pairing, rerenders=[relabel]), "source.input_sha256")
+
+    def test_copy_with_one_byte_flipped_is_not_a_control(self):
+        copied = flip(copy.deepcopy(side("port-host")), 5, 2, 3)
+        copied["source"]["wrong_input"] = dict(input="rng", change="none really", replaces="right")
+        refused(self, controls(side(), side("port-host"), rerenders=[copied]), "source.input_sha256",
+                "source.capture_sha256")
+
+    def test_same_run_id_is_not_a_separate_render(self):
+        wrong = rerendered(flip(side("port-host"), 5, 2, 3))
+        right = side("port-host")
+        right["source"]["request_id"] = wrong["source"]["request_id"] = "r" * 32
+        refused(self, controls(side(), right, rerenders=[wrong]), "request_id")
+
+    def test_renderer_and_output_path_must_match(self):
+        for field, value in (("execution_kind", "other"), ("profile_sha256", "another preset"), ("bus", "other"),
+                             ("transforms", ["order RGB->GRB"])):
+            wrong = rerendered(flip(side("port-host"), 5, 2, 3))
+            wrong["source"][field] = value
+            refused(self, controls(side(), side("port-host"), rerenders=[wrong]), f"source.{field}")
+
+    def test_wrong_clock_must_be_rendered_with_another_clock(self):
+        wrong = rerendered(flip(side("port-host"), 5, 2, 3), late_ms=0)
+        refused(self, controls(side(), side("port-host"), rerenders=[wrong]), "no compared frame qualifies")
+
+    def test_history_counts_only_frames_rendered_at_their_key_time(self):
+        late = rerendered(flip(side("port-host"), 5, 2, 3), input="history", late_ms=24)
+        refused(self, controls(side(), side("port-host"), rerenders=[late]), "no compared frame qualifies")
+        clockless = rerendered(flip(chip(), 5, 2, 3), input="history")  # no clock shown: no frame proves its time
+        refused(self, controls(chip(), chip(), pairing="frame", rerenders=[clockless]), "no compared frame qualifies")
+        partly = rerendered(flip(flip(side("port-host"), 0, 2, 3), 5, 2, 3), input="history")
+        partly["frames"][5]["rendered_ms"] += 24  # this frame was rendered at another time: it does not count
+        c = controls(side(), side("port-host"), rerenders=[partly])
+        run = c["wrong_input"]["runs"][0]
+        self.assertTrue(run["valid"] and run["failed_as_required"] and c["ok"])
+        self.assertEqual((run["counted_frames"], run["dependence_changed_frames"]), (7, 1))
+
+    def test_control_is_judged_on_counted_frames_only(self):
+        # The only change sits in a frame rendered at another time: it does not count.
+        wrong = rerendered(flip(side("port-host"), 5, 2, 3), input="history")
+        wrong["frames"][5]["rendered_ms"] += 24
+        c = controls(side(), side("port-host"), rerenders=[wrong])
+        run = c["wrong_input"]["runs"][0]
+        self.assertTrue(run["valid"])
+        self.assertFalse(run["failed_as_required"])
+        self.assertEqual(c["independent_of"], ["history"])
+        # A baseline difference outside the counted frames does not hide a change inside them.
+        right = flip(side("port-host"), 6, 0)
+        wrong = rerendered(flip(copy.deepcopy(right), 2, 0), input="history")
+        wrong["frames"][6]["rendered_ms"] += 24
+        c = controls(side(), right, rerenders=[wrong])
+        self.assertTrue(c["wrong_input"]["runs"][0]["failed_as_required"])
+
+    def test_undeclared_input_change_is_not_a_control(self):
+        wrong = rerendered(with_audio(flip(side("port-host"), 5, 2, 3), 9))
+        refused(self, controls(with_audio(side()), with_audio(side("port-host")), rerenders=[wrong]),
+                "undeclared input")
+
+    def test_declared_input_mismatch_fails_as_required(self):
+        wrong = rerendered(with_audio(side("port-host"), 9), input="audio", change="audio 9 instead of 0")
+        c = controls(with_audio(side()), with_audio(side("port-host")), rerenders=[wrong])
+        self.assertTrue(c["wrong_input"]["runs"][0]["valid"] and c["wrong_input"]["failed_as_required"])
 
 
 class OutputStageTests(unittest.TestCase):
@@ -292,21 +463,28 @@ class OutputStageTests(unittest.TestCase):
         self.assertEqual(outstage(bytes((100, 50, 10, 255, 1, 0)), "wled014:45"), bytes((17, 8, 1, 45, 0, 0)))
 
 
-def capture(n=4, rng=True):
-    frames = [dict(index=i, time_us=23_000 * i + 500, buses={"mapped": bytes([i + 1, 2, 3, 4, 5, i]).hex()},
-                   state={"segment": "00"}) for i in range(n)]
-    events = [dict(kind="rng", frame=i, phase="frame", value=100 + i) for i in range(n)] if rng else []
+def capture(n=4, rng=True, times=None, input_sha="1" * 64, request="0" * 32):
+    times = times if times is not None else [23_000 * i + 500 for i in range(n)]
+    frames = [dict(index=i, time_us=t, buses={"mapped": bytes([i + 1, 2, 3, 4, 5, i]).hex()},
+                   state={"segment": "00"}) for i, t in enumerate(times)]
+    events = [dict(kind="rng", frame=i, phase="frame", value=100 + i) for i in range(len(times))] if rng else []
     events.append(dict(kind="clock", frame=1, phase="frame", value=23, units="ms"))
     return {"schema": "vfl.capture.v1", "buses": [{"id": "mapped", "pixels": 2, "order": "RGB", "stage": "logical"}],
             "frames": frames, "events": events,
             "manifest": {"profile_id": "test", "execution_kind": "original-firmware", "backend": "ghidra-pcode",
+                         "input_sha256": input_sha, "request_id": request, "profile_sha256": "4" * 64,
                          "limitations": [], "capabilities": {"adc_log": False, "clock_log": True, "rng_log": rng,
                                                              "state": True}}}
 
 
+def keys(times):
+    return {"frames": [dict(time_us=t) for t in times]}
+
+
 class CaptureImportTests(unittest.TestCase):
     def test_injected_time_rng_and_no_clock_claim(self):
-        doc = from_capture(capture(), bus="mapped", kind="oracle", label="o", order="GRB")
+        doc = from_capture(capture(), bus="mapped", kind="oracle", label="o", order="GRB",
+                           origin_evidence=EVIDENCE)
         f = doc["frames"][2]
         self.assertEqual((f["millis"], f["now"]), (46, 46))
         self.assertEqual(f["rng"], [102])
@@ -317,11 +495,85 @@ class CaptureImportTests(unittest.TestCase):
         self.assertEqual(f["rgb"], bytes([2, 3, 3, 5, 4, 2]).hex())
 
     def test_wrong_history_side_keeps_the_correct_keys(self):
-        doc = from_capture(capture(), bus="mapped", kind="oracle", label="o", frame_offset=1,
+        doc = from_capture(capture(), bus="mapped", kind="oracle", label="o", frame_offset=1, origin_evidence=EVIDENCE,
                            wrong_input=dict(input="history", change="one extra call", replaces="left"))
         self.assertEqual([f["frame"] for f in doc["frames"]], [0, 1, 2])
         self.assertEqual(doc["frames"][0]["rgb"], capture()["frames"][1]["buses"]["mapped"])
         self.assertEqual(doc["source"]["wrong_input"]["frame_offset"], 1)
+        self.assertEqual((doc["source"]["frame_offset"], doc["source"]["keys_from"]), (1, "capture"))
+        self.assertIn("call number - 1", doc["frame_counter"]["note"])
+
+    def test_capture_import_needs_origin_evidence(self):
+        with self.assertRaisesRegex(LabError, "evidence"):
+            from_capture(capture(), bus="mapped", kind="oracle", label="o")
+        with self.assertRaisesRegex(LabError, "evidence"):
+            from_capture(capture(), bus="mapped", kind="oracle", label="o", origin_evidence=" ")
+
+
+class InputHidingTests(unittest.TestCase):
+    """Keys from another trace and frame offsets label frames with keys they were not rendered with."""
+
+    def test_keys_from_trace_and_frame_offset_need_a_declared_wrong_input(self):
+        host = capture(times=[0, 24_000, 48_000, 72_000])
+        with self.assertRaisesRegex(LabError, "--wrong-input"):
+            from_capture(host, bus="mapped", kind="port-host", label="h", origin_evidence=EVIDENCE,
+                         keys_from_trace=keys([0, 23_000, 47_000, 71_000]))
+        with self.assertRaisesRegex(LabError, "--wrong-input"):
+            from_capture(host, bus="mapped", kind="port-host", label="h", origin_evidence=EVIDENCE, frame_offset=3)
+        # Honestly imported, the host run rendered at 0/24/48 ms meets the oracle's 0/23/47 ms as an input mismatch.
+        oracle = from_capture(capture(times=[0, 23_000, 47_000, 71_000], input_sha="2" * 64), bus="mapped",
+                              kind="oracle", label="o", origin="effect call 0", origin_evidence=EVIDENCE)
+        port = from_capture(host, bus="mapped", kind="port-host", label="h", origin="effect call 0",
+                            origin_evidence=EVIDENCE)
+        r = compare(oracle, port, pairing="frame")
+        self.assertEqual(r["verdict"], "INPUT-MISMATCH")
+        self.assertEqual(r["input_mismatches"][0], dict(frame=1, input="millis", left=23, right=24))
+
+    def test_keys_and_offset_are_recorded_and_used(self):
+        normal = from_capture(capture(), bus="mapped", kind="oracle", label="o", origin_evidence=EVIDENCE)
+        self.assertEqual((normal["source"]["keys_from"], normal["source"]["frame_offset"]), ("capture", 0))
+        self.assertEqual([f["rendered_ms"] for f in normal["frames"]], [f["millis"] for f in normal["frames"]])
+        late = capture(times=[7_000, 30_000, 54_000, 78_000], input_sha="3" * 64)
+        wrong = from_capture(late, bus="mapped", kind="oracle", label="w", origin_evidence=EVIDENCE,
+                             keys_from_trace=keys([0, 23_000, 47_000, 71_000]),
+                             wrong_input=dict(input="clock", change="+7 ms", replaces="left"))
+        self.assertTrue(wrong["source"]["keys_from"].startswith("trace sha256:"))
+        self.assertEqual([(f["millis"], f["now"], f["rendered_ms"]) for f in wrong["frames"]],
+                         [(0, 0, 7), (23, 23, 30), (47, 47, 54), (71, 71, 78)])
+        self.assertEqual(wrong["source"]["capture_sha256"] != normal["source"]["capture_sha256"], True)
+        self.assertEqual(normal["source"]["request_id"], "0" * 32)
+
+    def test_a_relabelled_side_must_declare_its_wrong_input(self):
+        doc = from_capture(capture(), bus="mapped", kind="oracle", label="o", origin_evidence=EVIDENCE)
+        for field, value in (("frame_offset", 3), ("keys_from", "trace sha256:00")):
+            bad = copy.deepcopy(doc)
+            bad["source"][field] = value
+            with self.assertRaisesRegex(LabError, "wrong_input"):
+                validate(bad)
+
+    def test_a_rerendered_side_is_not_a_comparison_side(self):
+        with self.assertRaisesRegex(LabError, "re-rendered"):
+            compare(side(), rerendered(side("port-host")))
+        with self.assertRaisesRegex(LabError, "re-rendered"):
+            compare(rerendered(side(), replaces="left"), side("port-host"))
+
+    def test_cli_refuses_keys_and_offset_without_wrong_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "capture.json").write_text(json.dumps(capture()))
+            (tmp / "keys.json").write_text(json.dumps(keys([0, 23_000, 47_000, 71_000])))
+            base = ["strict-import", "capture", str(tmp / "capture.json"), "--bus", "mapped", "--side-kind",
+                    "port-host", "--label", "h", "--origin", "effect call 0", "--origin-evidence", EVIDENCE]
+            for extra in (["--keys-from-trace", str(tmp / "keys.json")], ["--frame-offset", "3"]):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    code = main(base + extra + ["--out", str(tmp / "side.json")])
+                self.assertEqual(code, 2)
+                self.assertIn("--wrong-input", err.getvalue())
+                self.assertFalse((tmp / "side.json").exists())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(base + ["--out", str(tmp / "side.json")]), 0)
+            self.assertEqual(json.loads((tmp / "side.json").read_text())["source"]["frame_offset"], 0)
 
 
 def msq(kind, seq, payload):
@@ -330,7 +582,7 @@ def msq(kind, seq, payload):
 
 
 def stream(frames, *, drop_bytes=(), drop_starts=(), extra_starts=(), tail=0, missed=(), corrupt_msq=False,
-           first_n=1, period_us=24000, first_us=1_000_000, gaps_after=None, quantize=False):
+           first_n=1, period_us=24000, first_us=1_000_000, gaps_after=None, quantize=False, bad_crc=()):
     """A synthetic tap v3 stream: SYNC maps the sample clock 1:1 onto the event clock + 1000 us.
     drop_bytes: frames whose WSF2/FCHK were lost in transport (counter still advances); missed: frames the decoder
     never saw (no bytes, counter does not advance); tail: last frames whose starts were never flushed."""
@@ -347,7 +599,8 @@ def stream(frames, *, drop_bytes=(), drop_starts=(), extra_starts=(), tail=0, mi
             continue
         if i not in drop_bytes:
             out += b"WSF2" + struct.pack("<BBHI", 0, 0, len(data), t) + data
-            out += msq(5, 1, struct.pack("<BBHIII", 0, 0, len(data), t, n, zlib.crc32(data)))
+            crc = zlib.crc32(data) ^ (1 if i in bad_crc else 0)  # bad_crc: bytes that fail their FCHK CRC-32
+            out += msq(5, 1, struct.pack("<BBHIII", 0, 0, len(data), t, n, crc))
         n += 1
         out += msq(2, 2, struct.pack("<BBHIQI", 0, 0, 0, t + 400, t + 1400, i + 2))
     starts.sort()
@@ -365,51 +618,79 @@ def lamp_frames(n=6):
     return [bytes([i + 1, 2 * i % 256, 3] * 120) for i in range(n)]
 
 
+def tap(data, **kw):
+    return from_tap_stream(data, leds=120, label="s", **dict(dict(origin_evidence=EVIDENCE), **kw))
+
+
+def boot_side(**kw):
+    """One black boot frame, 900 ms of silence, then five effect frames, imported with first_effect_frame 1."""
+    return tap(stream([bytes(360)] + lamp_frames(5), gaps_after=(0, 900_000)), first_effect_frame=1,
+               origin="effect call 0", **kw)
+
+
 class TapStreamTests(unittest.TestCase):
     def test_numbers_from_reset_with_precise_start_times(self):
-        doc = from_tap_stream(stream(lamp_frames()), leds=120, label="s")
+        doc = tap(stream(lamp_frames()))
         self.assertTrue(doc["frame_counter"]["complete"])
         self.assertEqual([f["frame"] for f in doc["frames"]], [0, 1, 2, 3, 4, 5])
         self.assertEqual(doc["frames"][1]["start_us"] - doc["frames"][0]["start_us"], 24000)
         self.assertFalse(doc["time"]["exact"])
 
     def test_lost_bytes_keep_numbers_but_block_completeness(self):
-        doc = from_tap_stream(stream(lamp_frames(), drop_bytes={2}), leds=120, label="s")
+        doc = tap(stream(lamp_frames(), drop_bytes={2}))
         self.assertEqual([f["frame"] for f in doc["frames"]], [0, 1, 3, 4, 5])
         self.assertEqual(doc["frames"][2]["rgb"], lamp_frames()[3].hex())
         self.assertFalse(doc["frame_counter"]["complete"])
         self.assertFalse(doc["source"]["completeness_checks"]["no_start_without_bytes"])
 
     def test_spurious_start_before_frame_0_is_not_complete(self):
-        doc = from_tap_stream(stream(lamp_frames(), extra_starts=[800_000]), leds=120, label="s")
+        doc = tap(stream(lamp_frames(), extra_starts=[800_000]))
         self.assertFalse(doc["frame_counter"]["complete"])
         self.assertFalse(doc["source"]["completeness_checks"]["start0_has_bytes"])
 
     def test_deleted_head_is_not_complete(self):
-        doc = from_tap_stream(stream(lamp_frames(), first_n=4), leds=120, label="s")
+        doc = tap(stream(lamp_frames(), first_n=4))
         self.assertFalse(doc["frame_counter"]["complete"])
         self.assertFalse(doc["source"]["completeness_checks"]["origin_is_first_count"])
 
     def test_frame_the_decoder_never_saw_breaks_the_fchk_offset(self):
-        doc = from_tap_stream(stream(lamp_frames(), missed={3}), leds=120, label="s")
+        doc = tap(stream(lamp_frames(), missed={3}))
         self.assertFalse(doc["source"]["completeness_checks"]["fchk_offset_constant"])
         self.assertFalse(doc["frame_counter"]["complete"])
 
+    def test_frame_failing_its_crc_is_rejected_not_kept(self):
+        doc = tap(stream(lamp_frames(), bad_crc={2}))
+        self.assertEqual([f["frame"] for f in doc["frames"]], [0, 1, 3, 4, 5])
+        self.assertNotIn(lamp_frames()[2].hex(), [f["rgb"] for f in doc["frames"]])
+        self.assertEqual(doc["source"]["rejected_frames"], 1)
+        self.assertFalse(doc["source"]["completeness_checks"]["no_rejected_frame"])
+        self.assertFalse(doc["frame_counter"]["complete"])
+
+    def test_tap_import_needs_origin_evidence_and_records_the_quiet(self):
+        with self.assertRaisesRegex(LabError, "evidence"):
+            from_tap_stream(stream(lamp_frames()), leds=120, label="s")
+        self.assertEqual(tap(stream(lamp_frames()))["source"]["quiet_before_ms"], 500.0)
+        doc = tap(stream(lamp_frames()), quiet_before_ms=999.0)
+        self.assertEqual(doc["source"]["quiet_before_ms"], 999.0)
+        self.assertTrue(doc["source"]["completeness_checks"]["origin_quiet"])
+        with self.assertRaisesRegex(LabError, "quiet"):
+            tap(stream(lamp_frames()), quiet_before_ms=MIN_GAP_MS - 1)
+
     def test_msq1_crc_failure_blocks_completeness(self):
-        doc = from_tap_stream(stream(lamp_frames(), corrupt_msq=True), leds=120, label="s")
+        doc = tap(stream(lamp_frames(), corrupt_msq=True))
         self.assertEqual(doc["source"]["msq1_crc_failures"], 1)
         self.assertFalse(doc["frame_counter"]["complete"])
 
     def test_lost_frame_starts_make_the_counter_incomplete(self):
-        doc = from_tap_stream(stream(lamp_frames(), drop_starts={3, 4}), leds=120, label="s")
+        doc = tap(stream(lamp_frames(), drop_starts={3, 4}))
         self.assertFalse(doc["frame_counter"]["complete"])
         self.assertEqual(doc["source"]["verified_frames_without_start"], 2)
 
     def test_tail_is_numbered_on_fchk_and_gaps_count(self):
-        doc = from_tap_stream(stream(lamp_frames(8), tail=3), leds=120, label="s")
+        doc = tap(stream(lamp_frames(8), tail=3))
         self.assertEqual([f["frame"] for f in doc["frames"]], list(range(8)))
         self.assertTrue(doc["frame_counter"]["complete"])
-        doc = from_tap_stream(stream(lamp_frames(8), tail=3, drop_bytes={6}), leds=120, label="s")
+        doc = tap(stream(lamp_frames(8), tail=3, drop_bytes={6}))
         self.assertEqual([f["frame"] for f in doc["frames"]], [0, 1, 2, 3, 4, 5, 7])
         self.assertEqual(doc["source"]["tail_fchk_gaps"], 1)
         self.assertFalse(doc["source"]["completeness_checks"]["no_fchk_gap"])
@@ -417,13 +698,13 @@ class TapStreamTests(unittest.TestCase):
         self.assertFalse(doc["frame_counter"]["complete"])
 
     def test_origin_needs_quiet_before_the_first_frame(self):
-        doc = from_tap_stream(stream(lamp_frames(), first_us=2000), leds=120, label="s")
+        doc = tap(stream(lamp_frames(), first_us=2000))
         self.assertFalse(doc["frame_counter"]["complete"])
 
     def test_first_effect_frame_is_verified_against_the_recording(self):
         frames = [bytes(360)] + lamp_frames(5)
         data = stream(frames, gaps_after=(0, 900_000))
-        with self.assertRaisesRegex(LabError, "needs evidence"):
+        with self.assertRaisesRegex(LabError, "evidence"):
             from_tap_stream(data, leds=120, label="s", first_effect_frame=1)
         doc = from_tap_stream(data, leds=120, label="s", first_effect_frame=1, origin="effect call 0",
                               origin_evidence="one boot frame before the boot preset")
@@ -433,6 +714,51 @@ class TapStreamTests(unittest.TestCase):
                             first_effect_frame=1, origin_evidence="claimed")
         with self.assertRaisesRegex(LabError, "boot gap"):
             from_tap_stream(stream(frames), leds=120, label="s", first_effect_frame=1, origin_evidence="claimed")
+
+    def test_boot_gap_has_a_floor(self):
+        data = stream([bytes(360)] * 2 + lamp_frames(4))  # 24 ms between all frames
+        for n, gap in ((2, 0), (1, 0), (1, MIN_GAP_MS - 1)):
+            with self.assertRaisesRegex(LabError, "boot gap"):
+                tap(data, first_effect_frame=n, boot_gap_ms=gap)
+        self.assertEqual(boot_side(boot_gap_ms=800.0)["source"]["boot_frames"]["boot_gap_ms"], 800.0)
+
+
+class BootClaimTests(unittest.TestCase):
+    """The comparator checks a side's boot-frame claim itself before it trusts the frame counter."""
+
+    def pair(self, mutate):
+        right = boot_side()
+        mutate(right)
+        return compare(boot_side(), right, pairing="frame")
+
+    def test_unaltered_claim_pairs(self):
+        r = self.pair(lambda d: None)
+        self.assertEqual((r["verdict"], r["pairing_problems"]), ("EXACT", []))
+
+    def test_altered_claims_invalidate_the_counter(self):
+        def gap(d):
+            d["source"]["boot_frames"]["gap_ms"] = 21.9
+
+        def floor(d):
+            d["source"]["boot_frames"]["boot_gap_ms"] = 0.0
+
+        def missing(d):
+            d["source"]["boot_frames"] = None
+
+        def lit(d):
+            d["frames"][0]["rgb"] = "01" + d["frames"][0]["rgb"][2:]
+
+        def starts(d):
+            d["frames"][1]["start_us"] = d["frames"][0]["start_us"] + 24_000
+
+        def numbering(d):
+            for f in d["frames"]:
+                f["frame"] = f["wire_frame"]
+
+        for mutate in (gap, floor, missing, lit, starts, numbering):
+            r = self.pair(mutate)
+            self.assertEqual(r["verdict"], "INCOMPLETE", mutate.__name__)
+            self.assertTrue(any("boot frame" in x for x in r["pairing_problems"]), (mutate.__name__, r))
 
 
 def blob(frames, *, lost_at=None, bad_crc=(), quiet_ms=1000.0, gap_after=None):
@@ -464,35 +790,48 @@ def blob(frames, *, lost_at=None, bad_crc=(), quiet_ms=1000.0, gap_after=None):
     return bytes(out), frame_points
 
 
+def s3(data, **kw):
+    return from_s3tap_blob(data, leds=480, label="b", **dict(dict(origin_evidence=EVIDENCE), **kw))
+
+
 class S3TapTests(unittest.TestCase):
     def frames(self):
         return [bytes([i + 1, 1, 2] * 480) for i in range(6)]
 
+    def test_s3tap_import_needs_origin_evidence_and_records_the_quiet(self):
+        data, _ = blob(self.frames())
+        with self.assertRaisesRegex(LabError, "evidence"):
+            from_s3tap_blob(data, leds=480, label="b")
+        self.assertEqual(s3(data, quiet_before_ms=800.0)["source"]["quiet_before_ms"], 800.0)
+        with self.assertRaisesRegex(LabError, "quiet"):
+            s3(data, quiet_before_ms=0.0)
+
+
     def test_complete_capture(self):
         data, _ = blob(self.frames())
-        doc = from_s3tap_blob(data, leds=480, label="b")
+        doc = s3(data)
         self.assertTrue(doc["frame_counter"]["complete"])
         self.assertEqual([f["frame"] for f in doc["frames"]], list(range(6)))
 
     def test_lost_buffer_in_span_and_rejected_frame(self):
         data, points = blob(self.frames())
         data, _ = blob(self.frames(), lost_at=(points[3], points[3] + 1))
-        self.assertFalse(from_s3tap_blob(data, leds=480, label="b")["frame_counter"]["complete"])
+        self.assertFalse(s3(data)["frame_counter"]["complete"])
         data, _ = blob(self.frames(), bad_crc={2})
-        doc = from_s3tap_blob(data, leds=480, label="b")
+        doc = s3(data)
         self.assertEqual([f["frame"] for f in doc["frames"]], [0, 1, 3, 4, 5])
         self.assertFalse(doc["frame_counter"]["complete"])
 
     def test_lost_buffer_in_the_quiet_time(self):
         data, points = blob(self.frames())
         data, _ = blob(self.frames(), lost_at=(points[0] - 100 * 8000, points[0] - 100 * 8000 + 1))
-        doc = from_s3tap_blob(data, leds=480, label="b")
+        doc = s3(data)
         self.assertFalse(doc["source"]["origin_proven"])
         self.assertFalse(doc["frame_counter"]["complete"])
 
     def test_reset_inside_the_capture(self):
         data, points = blob(self.frames(), gap_after=1)
-        with self.assertRaisesRegex(LabError, "needs evidence"):
+        with self.assertRaisesRegex(LabError, "evidence"):
             from_s3tap_blob(data, leds=480, label="b", after_gap_ms=300)
         doc = from_s3tap_blob(data, leds=480, label="b", after_gap_ms=300, origin_evidence="reset logged at frame 2")
         self.assertTrue(doc["frame_counter"]["complete"])
@@ -502,9 +841,23 @@ class S3TapTests(unittest.TestCase):
         self.assertFalse(doc["source"]["origin_proven"])
 
 
+class RunWholeTests(unittest.TestCase):
+    def test_run_whole_needs_origin_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            data = bytes([1, 2, 3] * 4) + bytes([4, 5, 6] * 4)
+            (tmp / "wire-ch0.bin").write_bytes(data)
+            (tmp / "wire-frames.jsonl").write_text("\n".join(json.dumps(dict(ch=0, offset=12 * i, bytes=12))
+                                                             for i in range(2)))
+            with self.assertRaisesRegex(LabError, "evidence"):
+                from_run_whole(tmp, channel=0, label="e", leds=4)
+            doc = from_run_whole(tmp, channel=0, label="e", leds=4, origin_evidence=EVIDENCE)
+            self.assertEqual(doc["frame_counter"]["evidence"], EVIDENCE)
+
+
 class TelemetryTests(unittest.TestCase):
     def recording(self, **kw):
-        return from_tap_stream(stream([bytes([i, 1, 2] * 120) for i in range(6)], **kw), leds=120, label="s")
+        return tap(stream([bytes([i, 1, 2] * 120) for i in range(6)], **kw))
 
     def records(self, *, stall_at=None, skip=(), rng=None, start=0):
         out, t = bytearray(), 5_000_000
@@ -532,7 +885,7 @@ class TelemetryTests(unittest.TestCase):
 
     def test_join_uses_precise_start_times_not_buffer_ends(self):
         frames = [bytes([i, 1, 2] * 120) for i in range(8)]
-        side = from_tap_stream(stream(frames, period_us=23000, quantize=True), leds=120, label="s")
+        side = tap(stream(frames, period_us=23000, quantize=True))
         ends = [f["recorder_us"] for f in side["frames"]]
         self.assertNotEqual(len({b - a for a, b in zip(ends, ends[1:])}), 1)  # buffer ends jitter by 4 ms steps
         out, t = bytearray(), 7_000_000
@@ -560,6 +913,14 @@ class TelemetryTests(unittest.TestCase):
         doc = telemetry.join(self.recording(), records)
         self.assertEqual([f["frame"] for f in doc["frames"]], [0, 1, 2, 4, 5])
         self.assertEqual(doc["source"]["telemetry"]["rows_without_record"], 1)
+        r = compare(doc, copy.deepcopy(doc), pairing="frame")
+        self.assertEqual(r["verdict"], "INCOMPLETE")
+        self.assertTrue(any("without a telemetry record" in x for x in r["incomplete_reasons"]))
+
+    def test_join_records_its_unmeasured_tolerance(self):
+        doc = telemetry.join(self.recording(), self.records()[0])
+        self.assertEqual(doc["source"]["telemetry"]["tolerance_us"], telemetry.JOIN_TOLERANCE_US)
+        self.assertIn("not measured", doc["source"]["telemetry"]["tolerance"])
 
     def test_truncated_rng_is_not_an_input(self):
         records, _ = self.records(rng=[])

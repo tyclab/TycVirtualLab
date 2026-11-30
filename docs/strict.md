@@ -11,29 +11,44 @@ inputs, are the output bytes identical?
   pairs equal frame counters from one named origin; every origin carries `frame_counter.evidence`. The module has
   no offset, shift, search or fit. A frame without a partner is unpaired; a frame without a key (for example a
   telemetry frame whose clock moved during the render) is unkeyed. Both are counted, never dropped silently.
-- **A pairing that is not valid gives INCOMPLETE.** No exact renderer clock for time pairing, no common origin, or
-  a frame counter not proven complete: the verdict is INCOMPLETE whatever the bytes say. Differences are still
-  listed for information.
+- **A pairing that is not valid gives INCOMPLETE.** No exact renderer clock for time pairing, no common origin, a
+  frame counter not proven complete, or a boot-frame claim the side does not show (below): the verdict is
+  INCOMPLETE whatever the bytes say. Differences are still listed for information.
 - **Inputs before bytes.** Per-frame inputs (`millis`, `now`, `rng`, `audio`) are compared first; unequal inputs
-  give INPUT-MISMATCH. An input recorded on one side only is accepted only if a side shows the code's reads of
-  that kind (`reads`) and every side that shows them shows none in that frame. A read that neither side records
-  blocks EXACT. Inputs neither side records are printed with every result.
+  give INPUT-MISMATCH. Under time pairing the frame counter is an input too when both sides count from one origin
+  and both counters are proven: equal clock values at different call numbers are different inputs. An input
+  recorded on one side only is accepted only if a side shows the code's reads of that kind (`reads`) and every side
+  that shows them shows none in that frame. A read that neither side records blocks EXACT. Inputs neither side
+  records are printed with every result.
+- **Relabelled sides are controls only.** A side whose keys come from another trace (`keys_from`) or whose frames
+  are relabelled by a frame offset (`frame_offset`) must declare `source.wrong_input`; the comparator refuses such a
+  side as a comparison side and uses it only with `--rerender`.
 - **Windows are rules.** `--window FIRST LAST` needs `--window-reason`: the rule and its evidence (for example a
   boot transition from the configured transition time and the measured frame period). Every frame the window
   excludes that both sides hold is listed with its number of differing bytes.
 - **Exact bytes.** Every differing byte is listed with frame, LED, channel and both values (`--diffs FILE` writes
   the full list as TSV).
-- **Verdicts.** Order: invalid pairing → INCOMPLETE (2); INPUT-MISMATCH (3); DIFFERENT (1); INCOMPLETE (2:
-  unpaired or unkeyed frames, inputs not shown unread, reads nobody recorded); UNINFORMATIVE (4: fewer than two
-  distinct lit frames per side); EXACT (0).
+- **Verdicts.** Order: invalid pairing → INCOMPLETE (2); INPUT-MISMATCH (3); DIFFERENT (1: a frame differs whose
+  inputs are all known equal); INCOMPLETE (2: differences only in frames whose inputs are not known equal, which are
+  listed in `differing_frames_inputs_unknown`; unpaired or unkeyed frames, inputs not shown unread, reads nobody
+  recorded, rows the telemetry join dropped (`source.telemetry.rows_without_record`)); UNINFORMATIVE (4: fewer than
+  two distinct lit frames per side); EXACT (0).
 - **Controls.** `--controls` runs:
   - a planted fault: one bit flipped in a byte that is equal on both sides in a paired frame; it must add exactly
     one difference, at that place;
-  - wrong-input controls from `--rerender SIDE`: the same renderer (same backend) run with a declared wrong input
+  - wrong-input controls from `--rerender SIDE`: the same renderer run with a declared wrong input
     (`source.wrong_input`: clock, rng, audio or history), labelled with the keys it should have had
-    (`strict-import capture --keys-from-trace`, `--frame-offset`). A control fails as required only when compared
-    output changes; unpaired frames do not count. A re-render that changes nothing is reported as independence
-    from that input.
+    (`strict-import capture --wrong-input ... --keys-from-trace`, `--frame-offset`). A control is refused (counts
+    for nothing) unless it shows it is a separate render by the same renderer and output path: `backend`,
+    `execution_kind`, `profile_sha256`, `bus` and `transforms` equal to the replaced side's; `input_sha256` and
+    `capture_sha256` recorded on both and different, and a different `request_id` where both record one. A relabel
+    of the same capture or an edited copy of a side fails these checks. Only frames that carry the declared change
+    count: for a wrong clock, frames rendered (`rendered_ms`) with a clock other than the replaced side's; for a
+    wrong history, frames rendered at the replaced side's clock, so a frame rendered at a neighbour's time (a
+    relabel in effect) never counts as history evidence. A re-render that also changes an undeclared input is
+    refused. A control fails as required only when, on the counted frames, the declared input's mismatches or the
+    differing bytes grow; unpaired frames do not count. A verified re-render that changes nothing is reported as
+    independence from that input.
 
   An EXACT whose planted fault and at least one wrong-input control did not both fail as required exits 5; any
   other verdict keeps its own exit code.
@@ -42,9 +57,12 @@ inputs, are the output bytes identical?
 
 `tycvl strict-import`:
 
+- Every importer needs `--origin-evidence`; no importer supplies a default text for it.
 - `capture`: a completed `vfl.capture.v1`. The harness wrote each frame's time, so `millis`/`now` are injected
-  inputs. RNG and ADC read logs become `reads`; clock reads are not claimed (the millis() hook does not see loads
-  of `strip.now`). `--trace` adds the supplied values as `audio`. `--order` and `--stage wled014:BRI`
+  inputs; each row also keeps `rendered_ms`, and the side records `keys_from`, `frame_offset`, `profile_sha256`,
+  `input_sha256`, `capture_sha256` and `request_id`. `--keys-from-trace` and `--frame-offset` are refused without
+  `--wrong-input`. RNG and ADC read logs become `reads`; clock reads are not claimed (the millis() hook does not
+  see loads of `strip.now`). `--trace` adds the supplied values as `audio`. `--order` and `--stage wled014:BRI`
   (NeoPixelBusLg `(v·(bri+1))>>8`) or `--stage wled16:BRI` (WLED 16.0.1 `color_fade` video mode,
   `colors.cpp:73-100`) are named transforms recorded in the side; they are models, not executed code.
 - `tap-stream`: a tap v3 live recording (WSF2 frames, FCHK CRC-32, MSQ1 CRC-16) that starts before the device
@@ -52,17 +70,23 @@ inputs, are the output bytes identical?
   its number. Each row keeps its `wire_frame` and precise `start_us`. The counter is complete only when every check
   in `source.completeness_checks` holds: origin quiet, start 0 has bytes, constant `fchk_n - wire_frame`, wire frame
   0 is the recorder's first count, no FCHK gap, rejected frame, MSQ1 CRC failure, start without bytes or frame
-  without a start. Time is the recorder's clock and is never a key.
+  without a start. Time is the recorder's clock and is never a key. `--quiet-before-ms` (at least 500, the floor
+  below) is recorded in the side as `source.quiet_before_ms`.
 - `--first-effect-frame N` (tap-stream) names the wire frame that carries the origin, for firmware that shows boot
-  frames first. It needs `--origin-evidence`, and the recording must show the claim: wire frames 0..N-1 verified
-  and black, then at least `--boot-gap-ms` before frame N; otherwise the import is refused. For WLED 16.0.1 the
-  value 1 was first located on 2026-11-30 by a diagnostic shift search, then confirmed in the source
-  (`wled.cpp:613`) and in the recording; the tool now checks the recording itself.
+  frames first. The recording must show the claim: wire frames 0..N-1 verified and black, then at least
+  `--boot-gap-ms` before frame N; otherwise the import is refused. `--boot-gap-ms` and `--quiet-before-ms` may not
+  be set under 500 ms: the bench recordings show frame periods of 22-24 ms, stalls of up to 72 ms (port), 373 ms
+  (Exoy) and 828 ms (factory GLORB, after wire frame 49), and boot gaps of 975 and 985 ms (port). Because a stall
+  can be longer than the floor, a gap alone never proves a boot; the black frames from wire frame 0 do. The
+  comparator checks the claim again from the side itself (`source.boot_frames`, the black rows, the numbering and
+  the rows' start times) and treats a counter whose claim it cannot see as invalid. For WLED 16.0.1 the value 1 was
+  first located on 2026-11-30 by a diagnostic shift search, then confirmed in the source (`wled.cpp:613`) and in the
+  recording; the tool now checks the recording itself.
 - `tap-stream --telemetry UART_LOG`: the same recording joined with the device's `LFT1` frame records (below);
   the side then carries the device's own `millis`/`strip.now` and can pair by time.
 - `s3tap-blob`: an S3 tap PSRAM capture, numbered on its per-channel frame counter. The origin is the first frame
-  after quiet capture with no DMA buffer lost in that time, or, with `--after-gap-ms` and evidence, the first frame
-  after a reset inside the capture with no buffer lost in that gap.
+  after quiet capture (`--quiet-before-ms`, recorded) with no DMA buffer lost in that time, or, with
+  `--after-gap-ms`, the first frame after a reset inside the capture with no buffer lost in that gap.
 - `run-whole`: Exoy `run_whole.py` wire records, numbered by transmission; `--leds` is required.
 
 ## Port telemetry (`LFT1`)
@@ -73,9 +97,11 @@ loop task's `hw_random` draws and AudioReactive's `volumeSmth`/`volumeRaw`/GEQ. 
 engine records (kind 2: engine `frame_ms`, MSGEQ7 bands, generator state, frame CRC; kind 3: step time, mic
 peak, `esp_random` draws). `vfl/telemetry.py` holds the layout; malformed records are counted, not raised. The
 join pairs record `show_index` k with the row whose `wire_frame` is k and refuses the mapping when the device's
-show intervals and the recorder's frame-start intervals (`start_us`) disagree, or when no interval can be checked.
-Rows without a record are dropped and counted. A frame whose `millis()` moved during the render gets no `millis`
-key. Records are dropped, never queued, when the device's UART buffer is full; the next record counts the drops.
+show intervals and the recorder's frame-start intervals (`start_us`) disagree by more than 300 µs, or when no
+interval can be checked. The 300 µs is not measured: it assumes the device-to-wire latency (bus start after
+`show_us`) varies less than that; it has not been measured on an image that writes `LFT1` records. Each joined side
+records the tolerance. Rows without a record are dropped and counted, and a nonzero count blocks EXACT. A frame
+whose `millis()` moved during the render gets no `millis` key. Records are dropped, never queued, when the device's UART buffer is full; the next record counts the drops.
 
 ## What it replaces
 

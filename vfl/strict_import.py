@@ -12,16 +12,30 @@ import struct
 import zlib
 from pathlib import Path
 
-from .model import LabError, load_json, require, validate_capture
-from .strict import SCHEMA, validate
+from .model import LabError, digest, load_json, require, validate_capture
+from .strict import MIN_GAP_MS, SCHEMA, validate
 
 # Tap v3 recorder (tap-fw/README.md, pdm-tap src/main.cpp) and WS2812 timing
 TAP_DMA_BUFFER_US = 4000      # one I2S DMA buffer of the 8 MHz sampler; a WSF2 time is the end of such a buffer
 WS2812_LED_US = 30            # 24 bits x 1.25 us: one LED's share of a frame on the wire
 START_MATCH_SLACK_US = 600    # frame-start ISR latency plus the trailing 50 us low, on top of transmission + buffer
 START_EARLY_US = 200          # a buffer may end up to this much before the nominal transmission end (sampler phase)
-QUIET_BEFORE_MS = 500.0       # default: longer than any lamp frame interval (16-26 ms), shorter than a boot (> 700 ms)
-BOOT_GAP_MS = 500.0           # default: a claimed boot frame must be followed by at least this much silence
+QUIET_BEFORE_MS = MIN_GAP_MS  # default and floor (strict.MIN_GAP_MS): recording time without frames before the origin
+BOOT_GAP_MS = MIN_GAP_MS      # default and floor: a claimed boot frame must be followed by at least this much silence
+
+
+def _evidence(text, what):
+    """Origin evidence is free text written by whoever imports; no importer supplies a default for it."""
+    require(isinstance(text, str) and bool(text.strip()),
+            f"{what} needs origin evidence (--origin-evidence): why the frame counter's origin holds")
+    return text.strip()
+
+
+def _floor(value, name):
+    require(isinstance(value, (int, float)) and value >= MIN_GAP_MS,
+            f"{name} {value} ms is under the {MIN_GAP_MS} ms floor: frame periods are 22-24 ms and stalls reach "
+            f"72-828 ms in the bench recordings, so a shorter silence proves no reset")
+    return float(value)
 
 
 def reorder(data, src, dst):
@@ -64,24 +78,31 @@ def _fade_video(px, amount):
 
 
 def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=None, origin="harness-start",
-                 origin_evidence="the harness renders frame index i as renderer call i", keys_from_trace=None,
-                 frame_offset=0, wrong_input=None):
+                 origin_evidence=None, keys_from_trace=None, frame_offset=0, wrong_input=None):
     """A completed TycVirtualLab ``vfl.capture.v1`` (original code in Ghidra/QEMU, or a host build).
 
     The harness supplied each frame's time, so millis/now are injected inputs (``time_us // 1000``, the value the
     profile's scheduler boundary writes). RNG and ADC read logs become ``reads``; clock reads are not claimed, because
     the millis() hook does not see the effect's loads of strip.now. Supplied trace values become ``audio``.
 
+    Each row keeps ``rendered_ms``, the time the harness rendered it with. The side records ``keys_from`` and
+    ``frame_offset``, the capture's digest and its run id, so a re-render control can be told from a relabel.
+
     A re-rendered wrong-input side: ``wrong_input`` = {"input", "change", "replaces"} names what was changed;
     ``keys_from_trace`` takes millis/now from the correct trace instead of the capture, and ``frame_offset`` labels
     harness frame i as i - offset (a wrong history of ``offset`` extra calls), so each frame pairs with the frame it
-    should have been.
+    should have been. Both label frames with keys they were not rendered with, so both are refused without
+    ``wrong_input``, and the comparator uses such a side only as a control.
     """
     validate_capture(capture)
+    origin_evidence = _evidence(origin_evidence, "a capture import")
     m = capture["manifest"]
     spec = next((b for b in capture["buses"] if b["id"] == bus), None)
     require(spec is not None, f"capture has no bus {bus}")
     require(type(frame_offset) is int and frame_offset >= 0, "frame_offset must be >= 0")
+    require(wrong_input is not None or (keys_from_trace is None and frame_offset == 0),
+            "keys from another trace (--keys-from-trace) and a frame offset (--frame-offset) label frames with keys "
+            "they were not rendered with: only a re-rendered wrong-input control (--wrong-input) may use them")
     src_order = spec["order"]
     dst = order or src_order
     logs = {k: m["capabilities"][k + "_log"] for k in ("clock", "rng", "adc")}
@@ -107,7 +128,8 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
             data = outstage(data, stage)
         label_index = index - frame_offset
         t = keys_from_trace["frames"][label_index]["time_us"] if keys_from_trace is not None else f["time_us"]
-        row = dict(frame=label_index, millis=t // 1000, now=t // 1000, rgb=data.hex())
+        row = dict(frame=label_index, millis=t // 1000, now=t // 1000, rendered_ms=f["time_us"] // 1000,
+                   rgb=data.hex())
         r = reads.get(index, {})
         row_reads = {name: len(r.get(log, [])) for name, log in (("rng", "rng"), ("audio", "adc")) if logs[log]}
         if row_reads:
@@ -125,8 +147,11 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
         transforms.append(f"order {src_order}->{dst}")
     if stage:
         transforms.append(f"output stage {stage} (model, not part of the executed code)")
+    keys_from = "capture" if keys_from_trace is None else f"trace sha256:{digest(keys_from_trace)}"
     source = dict(kind=kind, label=label, execution_kind=m["execution_kind"], backend=m["backend"],
-                  input_sha256=m.get("input_sha256"), bus=bus, transforms=transforms,
+                  profile_sha256=m.get("profile_sha256"), input_sha256=m.get("input_sha256"),
+                  capture_sha256=digest(capture), request_id=m.get("request_id"),
+                  bus=bus, transforms=transforms, keys_from=keys_from, frame_offset=frame_offset,
                   limitations=m.get("limitations", [])[:8])
     if wrong_input is not None:
         source["wrong_input"] = dict(wrong_input, frame_offset=frame_offset,
@@ -134,7 +159,9 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
     doc = dict(schema=SCHEMA, leds=spec["pixels"], order=dst, inputs=inputs, source=source,
                time=dict(source="injected", exact=True, units="ms = time_us // 1000 written by the scheduler boundary"),
                frame_counter=dict(origin=origin, complete=True,
-                                  note="frame index = renderer call number from the harness start",
+                                  note="frame index = renderer call number from the harness start" +
+                                       (f"; here frame = renderer call number - {frame_offset} (relabelled for a "
+                                        f"wrong-history control)" if frame_offset else ""),
                                   evidence=origin_evidence),
                frames=frames)
     return validate(doc)
@@ -200,9 +227,10 @@ def from_tap_stream(buf, *, leds, label, order="GRB", channel=0, quiet_before_ms
     their FCHK numbers. Each row keeps ``wire_frame`` and the precise ``start_us`` of its start (recorder event
     clock); the pairing key ``frame`` is ``wire_frame - first_effect_frame``.
 
-    ``first_effect_frame`` N > 0 claims that wire frames 0..N-1 are boot frames before the origin. It needs
-    evidence, and the recording must show it: those frames verified and black, then at least ``boot_gap_ms`` before
-    wire frame N. Otherwise the import is refused.
+    ``first_effect_frame`` N > 0 claims that wire frames 0..N-1 are boot frames before the origin. The recording
+    must show it: those frames verified and black, then at least ``boot_gap_ms`` (never under MIN_GAP_MS) before
+    wire frame N. Otherwise the import is refused. ``origin_evidence`` is always required; ``quiet_before_ms`` (never
+    under MIN_GAP_MS) is recorded in the side.
 
     The counter is ``complete`` only when every number is proven right and every frame accounted for: the origin
     quiet holds, start 0 carries verified bytes, fchk_n - wire_frame is the same for every row, the first row holds
@@ -211,6 +239,9 @@ def from_tap_stream(buf, *, leds, label, order="GRB", channel=0, quiet_before_ms
     never a pairing key.
     """
     import bisect
+    origin_evidence = _evidence(origin_evidence, "a tap-stream import")
+    quiet_before_ms = _floor(quiet_before_ms, "the quiet before the origin (--quiet-before-ms)")
+    boot_gap_ms = _floor(boot_gap_ms, "the boot gap (--boot-gap-ms)")
     frames, fchk, sync, starts, bad = parse_tap_stream(buf)
     index = {(f["ch"], f["t_us"], f["len"]): f for f in fchk if f["ch"] == channel}
     good, rejected = [], 0
@@ -272,8 +303,6 @@ def from_tap_stream(buf, *, leds, label, order="GRB", channel=0, quiet_before_ms
     require(type(first_effect_frame) is int and first_effect_frame >= 0, "first_effect_frame must be >= 0")
     boot = None
     if first_effect_frame:
-        require(isinstance(origin_evidence, str) and origin_evidence.strip(),
-                "first_effect_frame needs evidence: why the first wire frames are boot frames")
         n = first_effect_frame
         black = [j for j in range(n) if j in by_wire and not any(by_wire[j]["data"])]
         require(len(black) == n, f"wire frames 0..{n - 1} are not all verified and black: the boot frames are not shown")
@@ -301,11 +330,11 @@ def from_tap_stream(buf, *, leds, label, order="GRB", channel=0, quiet_before_ms
                            starts_without_verified_frame=starts_without_bytes,
                            verified_frames_without_start=unmatched, tail_frames_after_last_start_batch=len(tail),
                            tail_fchk_gaps=tail_gaps, quiet_before_first_frame_ms=round(quiet_ms, 3),
+                           quiet_before_ms=quiet_before_ms,
                            first_effect_frame=first_effect_frame, boot_frames=boot, completeness_checks=checks,
                            median_period_ms=med, long_intervals=long_intervals[:20]),
                time=dict(source="recorder", exact=False, units="recorder event clock; not the renderer's millis()"),
-               frame_counter=dict(origin=origin, complete=complete,
-                                  evidence=origin_evidence or f"recording starts {quiet_ms:.1f} ms before wire frame 0",
+               frame_counter=dict(origin=origin, complete=complete, evidence=origin_evidence,
                                   note="numbered on recorder frame starts (tail: FCHK numbers); complete = every "
                                        "check in source.completeness_checks holds"),
                frames=rows)
@@ -347,7 +376,10 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
     Origin: the first frame, proven by ``quiet_before_ms`` of capture before it with no DMA buffer lost in that
     quiet time; or, with ``after_gap_ms`` (a reset inside the capture, which needs evidence), the first frame after
     the first longer interval, proven only if no buffer was lost inside that interval. The counter is complete when
-    the origin is proven, the counter is contiguous, no frame was rejected, and no buffer was lost in the span."""
+    the origin is proven, the counter is contiguous, no frame was rejected, and no buffer was lost in the span.
+    ``origin_evidence`` is always required; ``quiet_before_ms`` (never under MIN_GAP_MS) is recorded in the side."""
+    origin_evidence = _evidence(origin_evidence, "an S3 tap import")
+    quiet_before_ms = _floor(quiet_before_ms, "the quiet before the origin (--quiet-before-ms)")
     recs = parse_s3tap_blob(blob)
     frames = [r for r in recs if r["kind"] == 1 and r["ch"] == channel]
     syncs = sorted((r for r in recs if r["kind"] == 2 and r["ch"] == channel), key=lambda r: r["a"])
@@ -373,10 +405,7 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
         origin_ok = quiet_ms >= quiet_before_ms and quiet_lost == 0
         first = 0
         rule = f"first frame, after {quiet_ms:.1f} ms of capture without frames; buffers lost in that time: {quiet_lost}"
-        evidence = origin_evidence or rule
     else:
-        require(isinstance(origin_evidence, str) and origin_evidence.strip(),
-                "a reset inside the capture (--after-gap-ms) needs evidence")
         gap = next((i for i, v in enumerate(intervals) if v > after_gap_ms), None)
         require(gap is not None, f"no interval above {after_gap_ms} ms in the capture")
         gap_lost = lost_between(frames[gap]["a"], frames[gap + 1]["a"])
@@ -384,7 +413,6 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
         first = gap + 1
         rule = (f"first frame after the first interval above {after_gap_ms} ms ({intervals[gap]:.1f} ms after frame "
                 f"{gap}); buffers lost inside that interval: {gap_lost}")
-        evidence = origin_evidence
     n0 = frames[first]["n"]
     span = frames[first:]
     contiguous = all(b["n"] == a["n"] + 1 for a, b in zip(span, span[1:]))
@@ -399,10 +427,10 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
                            recorder="S3 tap PSRAM capture, per-frame CRC-32, SYNC lost-buffer counter",
                            frames=len(frames), rejected_frames_in_span=rejected, frames_before_origin=first,
                            counter_contiguous=contiguous, buffers_lost_in_span=buffers_lost, origin_proven=origin_ok,
-                           origin_rule=rule, median_period_ms=med,
+                           origin_rule=rule, quiet_before_ms=quiet_before_ms, median_period_ms=med,
                            long_intervals=[[i, round(v, 3)] for i, v in enumerate(intervals) if med and v > 1.5 * med][:20]),
                time=dict(source="recorder", exact=False, units="recorder sample clock; not the renderer's clock"),
-               frame_counter=dict(origin=origin, complete=complete, evidence=evidence,
+               frame_counter=dict(origin=origin, complete=complete, evidence=origin_evidence,
                                   note="capture frame counter from the origin; complete = origin proven, counter "
                                        "contiguous, no rejected frame, no buffer lost in the span"),
                frames=rows)
@@ -412,11 +440,12 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
 # ---------------------------------------------------------------- Exoy run_whole (QEMU) wire records
 
 def from_run_whole(run, *, channel, label, leds, origin="first transmission of the emulator run",
-                   origin_evidence="the emulator boots from reset; transmission 0 is the first RMT frame of the run"):
+                   origin_evidence=None):
     """``run_whole.py`` output: wire-frames.jsonl + wire-ch<N>.bin, decoded wire bytes in GRB order.
 
     The emulator's guest clock is not recorded per renderer call here, so time is ``none``; the counter is the
-    transmission number from the first transmission of the run."""
+    transmission number from the first transmission of the run. ``origin_evidence`` is required."""
+    origin_evidence = _evidence(origin_evidence, "a run-whole import")
     run = Path(run)
     records = [json.loads(x) for x in (run / "wire-frames.jsonl").read_text().splitlines() if x.strip()]
     data = (run / f"wire-ch{channel}.bin").read_bytes()

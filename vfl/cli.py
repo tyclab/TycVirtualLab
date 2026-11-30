@@ -109,10 +109,11 @@ def parser():
     si.add_argument("--order", help="convert colour order, e.g. GRB")
     si.add_argument("--stage", help="named output-stage model, e.g. wled014:45 or wled16:45")
     si.add_argument("--trace", help="input trace whose per-frame values become the audio input")
-    si.add_argument("--keys-from-trace", help="capture: take millis/now keys from this (correct) trace; for a "
-                                              "re-rendered wrong-input side")
+    si.add_argument("--keys-from-trace", help="capture: take millis/now keys from this (correct) trace; only for a "
+                                              "re-rendered wrong-input side (needs --wrong-input)")
     si.add_argument("--frame-offset", type=int, default=0,
-                    help="capture: label harness frame i as i - N (a wrong history of N extra calls)")
+                    help="capture: label harness frame i as i - N (a wrong history of N extra calls; needs "
+                         "--wrong-input)")
     si.add_argument("--wrong-input", choices=["clock", "rng", "audio", "history"],
                     help="capture: this side was re-rendered with a wrong input of this kind")
     si.add_argument("--wrong-change", help="capture: what was changed (required with --wrong-input)")
@@ -120,7 +121,8 @@ def parser():
     si.add_argument("--leds", type=int, help="LED count (tap-stream, s3tap-blob, run-whole; required there)")
     si.add_argument("--channel", type=int, default=0)
     si.add_argument("--quiet-before-ms", type=float, default=500.0,
-                    help="recording time without frames required before the first frame (origin proof)")
+                    help="recording time without frames required before the first frame (origin proof; at least "
+                         "500, recorded in the side)")
     si.add_argument("--after-gap-ms", type=float,
                     help="s3tap-blob: origin = first frame after the first longer interval (a reset inside the "
                          "capture; needs --origin-evidence)")
@@ -131,8 +133,10 @@ def parser():
     si.add_argument("--first-effect-frame", type=int, default=0,
                     help="tap stream: wire frame number of the origin (e.g. 1 after one boot frame); needs "
                          "--origin-evidence, and the recording must show black boot frames followed by --boot-gap-ms")
-    si.add_argument("--boot-gap-ms", type=float, default=500.0)
-    si.add_argument("--origin-evidence", help="why this origin holds (source lines, measurement); kept in the side")
+    si.add_argument("--boot-gap-ms", type=float, default=500.0,
+                    help="silence required after the claimed boot frames (at least 500)")
+    si.add_argument("--origin-evidence", required=True,
+                    help="why the frame counter's origin holds (source lines, measurement); kept in the side")
     si.add_argument("--out", required=True)
     vr = sub.add_parser("verify-run", help="verify a completed run and its capture hash")
     vr.add_argument("path")
@@ -351,10 +355,15 @@ def main(argv=None):
                 if not w["runs"]:
                     print(f"control wrong-input: {w['status']} -> DID NOT FAIL")
                 for run in w["runs"]:
-                    print(f"control wrong-input {run['wrong_input']['input']} ({run['wrong_input']['change']}): "
-                          f"{run['result']['verdict']}, differing bytes {run['result']['differing_bytes']}, input "
-                          f"mismatches {len(run['result']['input_mismatches'])}, frames changed by the wrong input "
-                          f"{run['dependence_changed_frames']} of {run['compared_frames']} -> "
+                    declared = run["wrong_input"] or {}
+                    head = f"control wrong-input {declared.get('input', '?')} ({declared.get('change', 'undeclared')})"
+                    if not run["valid"]:
+                        print(f"{head}: REFUSED, " + "; ".join(run["problems"]) + " -> DID NOT FAIL")
+                        continue
+                    print(f"{head}: {run['result']['verdict']}, differing bytes {run['result']['differing_bytes']}, "
+                          f"input mismatches {len(run['result']['input_mismatches'])}, frames changed by the wrong "
+                          f"input {run['dependence_changed_frames']} of {run['counted_frames']} counted "
+                          f"({run['counted']}; {run['compared_frames']} compared) -> "
                           f"{'FAILED as required' if run['failed_as_required'] else 'DID NOT FAIL'}")
                 if controls_report["independent_of"]:
                     print("output unchanged by a wrong " + ", ".join(controls_report["independent_of"])
@@ -378,10 +387,11 @@ def main(argv=None):
                     wrong = dict(input=args.wrong_input, change=args.wrong_change, replaces=args.replaces)
                 trace = load_json(args.trace) if args.trace else None
                 keys = load_json(args.keys_from_trace) if args.keys_from_trace else None
-                options = dict(origin=args.origin, origin_evidence=args.origin_evidence) if args.origin else {}
+                options = dict(origin=args.origin) if args.origin else {}
                 doc = si.from_capture(load_json(args.path), bus=args.bus, kind=args.side_kind, label=args.label,
                                       order=args.order, stage=args.stage, trace=trace, keys_from_trace=keys,
-                                      frame_offset=args.frame_offset, wrong_input=wrong, **options)
+                                      frame_offset=args.frame_offset, wrong_input=wrong,
+                                      origin_evidence=args.origin_evidence, **options)
             elif args.kind == "tap-stream":
                 options = dict(origin=args.origin) if args.origin else {}
                 doc = si.from_tap_stream(Path(args.path).read_bytes(), leds=args.leds, label=args.label,
@@ -403,8 +413,9 @@ def main(argv=None):
                                          image_sha256=args.image_sha256, settings=settings,
                                          origin_evidence=args.origin_evidence, **options)
             else:
-                options = dict(origin=args.origin, origin_evidence=args.origin_evidence) if args.origin else {}
-                doc = si.from_run_whole(args.path, channel=args.channel, label=args.label, leds=args.leds, **options)
+                options = dict(origin=args.origin) if args.origin else {}
+                doc = si.from_run_whole(args.path, channel=args.channel, label=args.label, leds=args.leds,
+                                        origin_evidence=args.origin_evidence, **options)
             target = private_path(args.out)
             if target.exists():
                 raise LabError("output already exists; choose a fresh path")
