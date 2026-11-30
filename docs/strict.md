@@ -34,7 +34,22 @@ inputs, are the output bytes identical?
   reset. Frames are numbered on the recorder's frame-start detector from the first frame after the reset, so a
   frame whose bytes were lost keeps its number. The counter is complete only when every verified frame pairs
   with a start. Time is the recorder's clock and is never a key.
+- `tap-stream --telemetry UART_LOG`: the same recording joined with the device's `LFT1` frame records (below);
+  the side then carries the device's own `millis`/`strip.now` and can pair by time.
+- `s3tap-blob`: an S3 tap PSRAM capture, numbered on its per-channel frame counter from the first frame after the
+  reset (proven by quiet capture before it, or `--after-gap-ms` for a reset inside the capture).
 - `run-whole`: Exoy `run_whole.py` wire records, numbered by transmission.
+
+## Port telemetry (`LFT1`)
+
+Port images built with `-D LAMP_FRAME_TELEMETRY` write one CRC-16 framed record per `show()` to their UART:
+show and render counters, `millis()` at the start and end of the render, `strip.now`, the bus start time, the
+loop task's `hw_random` draws and AudioReactive's `volumeSmth`/`volumeRaw`/GEQ. HyperCube and Exoy usermods add
+engine records (kind 2: engine `frame_ms`, MSGEQ7 bands, generator state, frame CRC; kind 3: step time, mic
+peak, `esp_random` draws). `vfl/telemetry.py` holds the layout. The join pairs record `show_index` k with wire
+frame k after the reset and refuses the mapping when the device's show intervals and the recorder's frame-start
+intervals disagree. A frame whose `millis()` moved during the render gets no `millis` key, so it cannot pair by
+time. Records are dropped, never queued, when the UART buffer is full; the next record counts the drops.
 
 ## What it replaces
 
