@@ -6,6 +6,7 @@ import zlib
 from vfl.model import LabError
 from vfl.strict import compare, controls, lines, validate
 from vfl.strict_import import _crc16, _fade_video, from_tap_stream, outstage
+from vfl import telemetry
 
 
 def side(kind="oracle", frames=None, *, time_source="injected", exact=True, origin="effect call 0", inputs=(),
@@ -204,6 +205,52 @@ class TapStreamTests(unittest.TestCase):
         doc = from_tap_stream(stream(self.frames(), drop_starts={3, 4}), leds=120, label="synthetic")
         self.assertFalse(doc["frame_counter"]["complete"])
         self.assertEqual(doc["source"]["verified_frames_without_start"], 2)
+
+
+class TelemetryTests(unittest.TestCase):
+    def recording(self):
+        frames = [bytes([i, 1, 2] * 120) for i in range(6)]
+        return from_tap_stream(stream(frames), leds=120, label="synthetic")
+
+    def records(self, shift=0, stall_at=None):
+        out = bytearray()
+        t = 5_000_000
+        for k in range(6):
+            out += telemetry.encode(dict(show_index=k + shift, service_index=k, now_up=900 + 24 * k,
+                                         strip_now=900 + 24 * k, millis_end=900 + 24 * k + (1 if k == 4 else 0),
+                                         show_us=t, rng=[k, 7], audio=dict(volume_smth=1.5, volume_raw=-3,
+                                                                           geq=list(range(16)))))
+            t += 24_000 + (500_000 if stall_at == k else 0)
+        return telemetry.parse(bytes(out) + b"LFT1junk")
+
+    def test_parse_roundtrip_and_join(self):
+        records, bad = self.records()
+        self.assertEqual((len(records), bad), (6, 0))
+        self.assertEqual(records[2]["rng"], [2, 7])
+        side = telemetry.join(self.recording(), records)
+        self.assertTrue(side["time"]["exact"])
+        self.assertEqual(side["frames"][3]["millis"], 972)
+        self.assertNotIn("millis", side["frames"][4])  # the clock moved during that render
+        self.assertEqual(side["inputs"], ["rng", "audio"])
+
+    def test_join_refuses_disagreeing_intervals(self):
+        records, _ = self.records(stall_at=2)
+        with self.assertRaisesRegex(LabError, "disagree on 1 frame intervals"):
+            telemetry.join(self.recording(), records)
+
+    def test_engine_records(self):
+        cube = struct.pack("<IIBB7HIIIB", 9, 1234, 1, 1, *range(7), 5, 6, 0xdeadbeef, 255)
+        exoy = struct.pack("<IBIBHBBB2II", 9, 1, 1240, 1, 1400, 1, 2, 2, 11, 12, 0)
+        records, bad = telemetry.parse(telemetry.frame(2, cube) + telemetry.frame(3, exoy))
+        self.assertEqual(bad, 0)
+        self.assertEqual((records[0]["frame_ms"], records[0]["bands"][6], records[0]["hwrng_after"]), (1234, 6, 6))
+        self.assertEqual((records[1]["lamp"], records[1]["mic_peak"], records[1]["rng"]), (1, 1400, [11, 12]))
+
+    def test_corrupt_record_is_counted_not_used(self):
+        data = bytearray(telemetry.encode(dict(show_index=0, service_index=0, now_up=1, strip_now=1, millis_end=1,
+                                               show_us=1)))
+        data[12] ^= 0xFF
+        self.assertEqual(telemetry.parse(bytes(data)), ([], 1))
 
 
 if __name__ == "__main__":

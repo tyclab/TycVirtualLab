@@ -97,6 +97,7 @@ def parser():
     s.add_argument("--out", help="write the JSON report")
     si = sub.add_parser("strict-import", help="convert a capture or recording into a vfl.strict-frames.v1 side")
     si.add_argument("kind", choices=["capture", "tap-stream", "run-whole"])
+    si.add_argument("--telemetry", help="tap-stream: the device UART log with LFT1 frame records to join by show index")
     si.add_argument("path", help="capture.json, tap .raw recording, or run_whole folder")
     si.add_argument("--label", required=True)
     si.add_argument("--side-kind", choices=["oracle", "port-host", "chip", "emulator", "prediction"])
@@ -339,6 +340,11 @@ def main(argv=None):
                                          settings=settings,
                                          origin=args.origin or "first frame on the wire after the device reset",
                                          origin_evidence=args.origin_evidence)
+                if args.telemetry:
+                    from .telemetry import join, parse
+                    records, bad = parse(Path(args.telemetry).read_bytes())
+                    doc = join(doc, records)
+                    doc["source"]["telemetry"]["crc_failures"] = bad
             else:
                 doc = si.from_run_whole(args.path, channel=args.channel, label=args.label, leds=args.leds)
             target = private_path(args.out)
