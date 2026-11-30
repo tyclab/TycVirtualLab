@@ -114,6 +114,8 @@ def parser():
     si.add_argument("--image-sha256")
     si.add_argument("--settings", help="JSON object describing the device settings of the recording")
     si.add_argument("--origin", help="name the frame-counter origin (both sides must name the same origin to pair)")
+    si.add_argument("--first-effect-frame", type=int, default=0,
+                    help="tap stream: wire frame number of the origin (e.g. 1 after one boot frame); state the evidence")
     si.add_argument("--origin-evidence", help="why this origin holds (source lines, measurement); kept in the side")
     si.add_argument("--out", required=True)
     vr = sub.add_parser("verify-run", help="verify a completed run and its capture hash")
@@ -341,7 +343,7 @@ def main(argv=None):
                                          quiet_before_ms=args.quiet_before_ms, image_sha256=args.image_sha256,
                                          settings=settings,
                                          origin=args.origin or "first frame on the wire after the device reset",
-                                         origin_evidence=args.origin_evidence)
+                                         origin_evidence=args.origin_evidence, first_effect_frame=args.first_effect_frame)
                 if args.telemetry:
                     from .telemetry import join, parse
                     records, bad = parse(Path(args.telemetry).read_bytes())

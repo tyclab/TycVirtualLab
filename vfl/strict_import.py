@@ -164,7 +164,7 @@ def parse_tap_stream(buf):
 
 def from_tap_stream(buf, *, leds, label, order="GRB", channel=0, quiet_before_ms=500.0, image_sha256=None,
                     settings=None, frame_us=30, origin="first frame on the wire after the device reset",
-                    origin_evidence=None):
+                    origin_evidence=None, first_effect_frame=0):
     """A live tap recording that starts before the device's reset.
 
     Frame counter: 0 is the first frame on the wire after the reset, which must follow at least
@@ -232,7 +232,11 @@ def from_tap_stream(buf, *, leds, label, order="GRB", channel=0, quiet_before_ms
     intervals = [(b - a) / 1000 for a, b in zip(st, st[1:])]
     med = sorted(intervals)[len(intervals) // 2] if intervals else 0
     long_intervals = [[i, round(v, 3)] for i, v in enumerate(intervals) if med and v > 1.5 * med]
-    rows = [dict(frame=j, rgb=g["data"].hex(), recorder_us=int(ev_of(g["t_us"])), fchk_n=g["n"]) for j, g in numbered]
+    # first_effect_frame: the wire frame that carries the origin (e.g. 1 when the firmware shows one boot frame before
+    # its first effect call); it must be named with its evidence and is kept in the side, never searched for.
+    require(type(first_effect_frame) is int and first_effect_frame >= 0, "first_effect_frame must be >= 0")
+    rows = [dict(frame=j - first_effect_frame, rgb=g["data"].hex(), recorder_us=int(ev_of(g["t_us"])), fchk_n=g["n"])
+            for j, g in numbered]
     doc = dict(schema=SCHEMA, leds=leds, order=order, inputs=[],
                source=dict(kind="chip", label=label, image_sha256=image_sha256, settings=settings or {},
                            transforms=[], recorder="tap v3 stream, WSF2 + FCHK CRC-32 + MSQ1 CRC-16",
@@ -241,6 +245,7 @@ def from_tap_stream(buf, *, leds, label, order="GRB", channel=0, quiet_before_ms
                            starts_without_verified_frame=starts_without_bytes,
                            verified_frames_without_start=unmatched, tail_frames_after_last_start_batch=len(tail),
                            tail_fchk_gaps=tail_gaps, quiet_before_first_frame_ms=round(quiet_ms, 3),
+                           first_effect_frame=first_effect_frame,
                            median_period_ms=med, long_intervals=long_intervals[:20]),
                time=dict(source="recorder", exact=False, units="recorder event clock; not the renderer's millis()"),
                frame_counter=dict(origin=origin, complete=complete, evidence=origin_evidence,
