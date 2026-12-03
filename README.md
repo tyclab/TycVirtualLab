@@ -57,10 +57,9 @@ GLORB replay against a port recording checks reproduction of that port. The
 at the driver boundary; its report declares `routine-diagnostic`. Neither
 measurement establishes whole-board or microphone-at-the-pin equivalence.
 
-A separate external ESP32-S3 RMT model now has a measured SDK transmit path and
-a [bounded GLORB wire comparison](docs/glorb-original.md#external-s3-rmt-measurement).
-The GLORB image still differs from the chip. This does not change the public
-`glorb-audio` command's PCM routine boundary or add a PDM input capability.
+The [external ESP32-S3 RMT measurements](docs/glorb-original.md#external-s3-rmt-measurement)
+cover SDK transmission and a bounded comparison with a GLORB chip recording. The GLORB image
+still differs from the chip; `glorb-audio` accepts PCM at its declared routine boundary.
 
 See [device details](docs/devices.md) and the [measured audio workflow](docs/calibration.md).
 
@@ -137,8 +136,7 @@ above 32 kHz. Existing captures can inform a private calibration configuration;
 they are never bundled into the source distribution.
 
 The public external-process interface can host Ghidra, QEMU, a recovered native
-renderer, or another execution engine without pretending those engines already
-model a particular device. The included `tycvl-ghidra` adapter executes configured
+renderer, or another execution engine with each profile declaring the hardware it models. The included `tycvl-ghidra` adapter executes configured
 Xtensa call0 and register-window routines, with images supplied externally;
 see [docs/ghidra.md](docs/ghidra.md). The included Exoy board adapter uses QEMU and
 Xtensa GDB; additional devices need their own board integration.
@@ -150,7 +148,7 @@ embedding firmware addresses. See [docs/adapters.md](docs/adapters.md).
 
 ## What a comparison proves
 
-New captures also identify the execution boundary with `execution_scope`. `routine-diagnostic` runs selected original instructions with declared hooks. `board-diagnostic` runs the QEMU board with the debugger and watchdog settings recorded in its manifest. `host-renderer` executes compiled renderer source. A scheduled Ghidra frame time and the board's observed CCOUNT are distinct clock sources. Ghidra records actual frame clock reads and the audio boundary observed. The recorded scope describes execution only. Historical captures retain their original bytes and hashes.
+`execution_scope` identifies the execution boundary in a capture. `routine-diagnostic` runs selected original instructions with declared hooks. `board-diagnostic` runs the QEMU board with the debugger and watchdog settings recorded in its manifest. `host-renderer` executes compiled renderer source. A scheduled Ghidra frame time and the board's observed CCOUNT are distinct clock sources. Ghidra records actual frame clock reads and the audio boundary observed. Existing capture hashes refer to the original bytes.
 
 Capture manifests distinguish `original-firmware`, `recovered-code`, `synthetic`,
 and `replay`. Execution kind is an explicit adapter declaration checked against
