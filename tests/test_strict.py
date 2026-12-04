@@ -1011,13 +1011,17 @@ class BootClaimTests(unittest.TestCase):
             self.assertTrue(any("boot frame" in x for x in r["pairing_problems"]), (mutate.__name__, r))
 
 
-def blob(frames, *, lost_at=None, bad_crc=(), quiet_ms=1000.0, gap_after=None, gaps=None):
+def blob(frames, *, lost_at=None, bad_crc=(), quiet_ms=1000.0, gap_after=None, gaps=None, start_count=99):
     """A synthetic S3 tap capture: HDR (sample count and lost-buffer count at start), FRAME and SYNC records."""
     def rec(kind, ch, payload=b"", n=0, a=0, b=0, c=0):
         head = struct.pack("<BBHIQQIIII", kind, ch, len(payload), n, a, b, c, 0, 0, 0)
         return head + payload + bytes((-len(payload)) % 4)
     start = 10_000_000
-    out = bytearray(rec(0, 0, b"fw=4 tot0=%d gaps0=7" % start))
+    # capText records wsfCount at capture start; endFrame pre-increments it for each FRAME.
+    header = b"fw=4 tot0=%d gaps0=7" % start
+    if start_count is not None:
+        header += b" wsf0=%d" % start_count
+    out = bytearray(rec(0, 0, header))
     a = start + int(quiet_ms * 8000)
     lost = 7
     sync_points = list(range(start, a + 24000 * 8 * (len(frames) + 40), 32000))
@@ -1045,7 +1049,29 @@ def s3(data, **kw):
     return from_s3tap_blob(data, leds=480, label="b", **dict(dict(origin_evidence=EVIDENCE), **kw))
 
 
+def drop_blob_records(data, drop):
+    kept, pos = [], 0
+    while pos < len(data):
+        kind, ch, length, n = struct.unpack_from("<BBHI", data, pos)
+        end = pos + 40 + ((length + 3) & ~3)
+        if not drop(kind, n):
+            kept.append(data[pos:end])
+        pos = end
+    return b"".join(kept)
+
+
 class S3TapTests(unittest.TestCase):
+    def test_deleted_head_or_unrecorded_start_counter_is_incomplete(self):
+        data, _ = blob(self.frames())
+        deleted = drop_blob_records(data, lambda kind, n: kind == 1 and n == 100)
+        missing, _ = blob(self.frames(), start_count=None)
+        for data in (deleted, missing):
+            doc = s3(data)
+            self.assertFalse(doc['source']['origin_proven'])
+            self.assertFalse(doc['frame_counter']['complete'])
+            self.assertEqual(compare(doc, another_run(doc), pairing='frame')['verdict'], 'INCOMPLETE')
+        self.assertEqual(s3(deleted)['frames'][0]['frame'], 1)
+
     def frames(self):
         return [bytes([i + 1, 1, 2] * 480) for i in range(6)]
 

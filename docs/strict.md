@@ -100,9 +100,9 @@ Either side can be an oracle running original code, a port host build, a chip re
 - `tap-stream --telemetry UART_LOG`: the same recording joined with the device's `LFT1` frame records (below);
   the side then carries the device's own `millis`/`strip.now` and can pair by time.
 - `s3tap-blob`: an S3 tap PSRAM capture, numbered on its per-channel frame counter from the reset: the start of
-  the capture after quiet (`--quiet-before-ms`, recorded) with no DMA buffer lost in that time, or, with
+  the capture after quiet (`--quiet-before-ms`, recorded), with the first counter equal to the header's `wsf<N>` plus one and no DMA buffer lost in that time, or, with
   `--after-gap-ms` (at least 500), a reset inside the capture at the first longer interval with no buffer lost in
-  it. A gap alone is no proof of a reset (the Exoy chip stalls 373 ms, the factory GLORB 828 ms), so that path
+  it and consecutive frame counters across it. A gap alone is no proof of a reset (the Exoy chip stalls 373 ms, the factory GLORB 828 ms), so that path
   also needs the boot frames shown, as for a tap-stream: `--first-effect-frame N` frames after the gap verified and
   black, then at least `--boot-gap-ms` before frame N. Rows keep `wire_frame`, and the comparator checks the claim
   again. The Exoy v2.1 boot 2 capture cannot be imported this way: its reset gap is 325.9 ms and the frames after

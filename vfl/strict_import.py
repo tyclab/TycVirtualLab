@@ -399,7 +399,7 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
     """An S3 tap PSRAM capture, numbered on the capture's per-channel frame counter from the origin.
 
     The reset is the start of the capture, proven by ``quiet_before_ms`` of capture before the first frame with no
-    DMA buffer lost in that quiet time; or, with ``after_gap_ms``, a reset inside the capture at the first longer
+    DMA buffer lost in that quiet time and the first frame matching the header's WSF counter plus one; or, with ``after_gap_ms``, a reset inside the capture at the first longer
     interval, with no buffer lost inside it. A gap alone never proves a reset inside a capture (stalls of up to
     828 ms were recorded), so that path also needs the boot frames shown, as a tap-stream boot claim does:
     ``first_effect_frame`` N >= 1 frames after the reset verified and black, then at least ``boot_gap_ms`` before
@@ -429,13 +429,16 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
     if after_gap_ms is None:
         start_samples = _hdr_value(hdr, f"tot{channel}")
         start_lost = _hdr_value(hdr, f"gaps{channel}")
+        start_count = _hdr_value(hdr, f"wsf{channel}")
+        n0 = start_count + 1 if start_count is not None else frames[0]["n"]
         require(start_samples is not None and start_lost is not None,
                 "capture header lacks the sample count or the lost-buffer count at its start")
         quiet_ms = (frames[0]["a"] - start_samples) / (S3TAP_SAMPLES_PER_US * 1000)
         quiet_lost = max([r["c"] for r in syncs if r["a"] <= frames[0]["a"]] + [start_lost]) - start_lost
-        origin_ok = quiet_ms >= quiet_before_ms and quiet_lost == 0
+        origin_ok = quiet_ms >= quiet_before_ms and quiet_lost == 0 and start_count is not None and frames[0]["n"] == n0
         first = 0
-        rule = f"first frame, after {quiet_ms:.1f} ms of capture without frames; buffers lost in that time: {quiet_lost}"
+        rule = (f"first frame, after {quiet_ms:.1f} ms of capture without frames; buffers lost in that time: {quiet_lost}; "
+                f"header WSF count: {start_count}; first recorded counter: {frames[0]['n']}")
     else:
         after_gap_ms = _floor(after_gap_ms, "the reset gap (--after-gap-ms)")
         require(first_effect_frame >= 1,
@@ -444,8 +447,9 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
         gap = next((i for i, v in enumerate(intervals) if v > after_gap_ms), None)
         require(gap is not None, f"no interval above {after_gap_ms} ms in the capture")
         gap_lost = lost_between(frames[gap]["a"], frames[gap + 1]["a"])
-        origin_ok = gap_lost == 0
+        origin_ok = gap_lost == 0 and frames[gap + 1]["n"] == frames[gap]["n"] + 1
         first = gap + 1
+        n0 = frames[first]["n"]
         rule = (f"first frame after the first interval above {after_gap_ms} ms ({intervals[gap]:.1f} ms after frame "
                 f"{gap}); buffers lost inside that interval: {gap_lost}")
     n, boot = first_effect_frame, None
@@ -460,7 +464,6 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
         require(boot_gap >= boot_gap_ms, f"frame {first + n} follows the last boot frame after {boot_gap:.1f} ms, "
                                          f"under the {boot_gap_ms} ms boot gap")
         boot = dict(frames=n, black=True, gap_ms=round(boot_gap, 3), boot_gap_ms=boot_gap_ms)
-    n0 = frames[first]["n"]
     span = frames[first:]
     contiguous = all(b["n"] == a["n"] + 1 for a, b in zip(span, span[1:]))
     rejected = sum(1 for r in span if r not in good)
