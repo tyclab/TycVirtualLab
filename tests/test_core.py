@@ -36,6 +36,18 @@ def identified_capture(p=None, t=None):
 
 
 class CoreTests(unittest.TestCase):
+    def test_repeat_requires_two_recorded_run_identities(self):
+        left = identified_capture()
+        left["manifest"]["request_id"] = "1" * 32
+        for request_id in (None, "1" * 32):
+            right = copy.deepcopy(left)
+            if request_id is not None:
+                right["manifest"]["request_id"] = request_id
+            else:
+                right["manifest"].pop("request_id")
+            with self.subTest(request_id=request_id), self.assertRaisesRegex(LabError, "distinct run"):
+                compare(left, right, repeat=True)
+
     def test_json_rejects_duplicate_nonfinite_and_truncated(self):
         with tempfile.TemporaryDirectory() as directory:
             p = Path(directory) / "data.json"
@@ -162,11 +174,15 @@ class CoreTests(unittest.TestCase):
         again = copy.deepcopy(left)
         again["manifest"]["limitations"] = list(again["manifest"]["limitations"]) + ["a second run"]
         self.assertEqual(compare(left, again)["inconclusive_reasons"], ["same-implementation"])
-        for other_run in (again, copy.deepcopy(left)):  # a deterministic implementation repeats its capture exactly
+        for other_run in (again, copy.deepcopy(left)):  # distinct runs retain identical output
+            left["manifest"]["request_id"] = "1" * 32
+            other_run["manifest"]["request_id"] = "2" * 32
             repeat = compare(left, other_run, repeat=True)
             self.assertEqual((repeat["verdict"], repeat["relation"]), ("equal", "repeat"))
         with self.assertRaisesRegex(LabError, "implementations differ"):
-            compare(left, second(left), repeat=True)
+            other = second(left)
+            other["manifest"]["request_id"] = "3" * 32
+            compare(left, other, repeat=True)
         # frames without light
         black_left, black_right = copy.deepcopy(left), second(left)
         for capture_ in (black_left, black_right):
