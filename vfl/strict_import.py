@@ -12,7 +12,7 @@ import struct
 import zlib
 from pathlib import Path
 
-from .model import LabError, digest, load_json, require, validate_capture
+from .model import LabError, digest, integer, load_json, mapping, require, validate_capture
 from .strict import MIN_GAP_MS, SCHEMA, validate
 
 # Tap v3 recorder (tap-fw/README.md, pdm-tap src/main.cpp) and WS2812 timing
@@ -132,6 +132,18 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
     if keys_from_trace is not None:
         require(len(keys_from_trace["frames"]) >= len(capture["frames"]) - frame_offset,
                 "the key trace is shorter than the capture")
+    key_clocks, timebase = [], 0
+    if keys_from_trace is not None and exact_clock:
+        for f in keys_from_trace["frames"]:
+            millis = f["time_us"] // 1000
+            now = millis
+            if m["backend"] == "glorb-host-v1":
+                millis &= 0xffffffff
+                control = f.get("controls", {})
+                if "effect_time_ms" in control:
+                    timebase = integer(control["effect_time_ms"], "effect_time_ms", 0, 2**31 - 1) - millis
+                now = (millis + timebase) & 0xffffffff
+            key_clocks.append(dict(millis=millis, now=now))
     frames = []
     for f in capture["frames"]:
         index = f["index"]
@@ -143,15 +155,16 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
         if stage:
             data = outstage(data, stage)
         label_index = index - frame_offset
-        t = keys_from_trace["frames"][label_index]["time_us"] if keys_from_trace is not None else f["time_us"]
         row = dict(frame=label_index, rgb=data.hex())
         if not exact_clock:
             row["display_us"] = f["time_us"]
         if exact_clock:
-            clock = f.get("renderer_clock", dict(millis=f["time_us"] // 1000, now=f["time_us"] // 1000))
-            row.update(millis=t // 1000 if keys_from_trace is not None else clock["millis"],
-                       now=t // 1000 if keys_from_trace is not None else clock["now"],
-                       rendered_ms=clock["millis"], rendered_now=clock["now"])
+            clock = mapping(f.get("renderer_clock", dict(millis=f["time_us"] // 1000, now=f["time_us"] // 1000)),
+                            "renderer_clock")
+            for name in ("millis", "now"):
+                integer(clock.get(name), "renderer_clock." + name, 0, 2**64 - 1)
+            row.update(key_clocks[label_index] if key_clocks else {name: clock[name] for name in ("millis", "now")})
+            row.update(rendered_ms=clock["millis"], rendered_now=clock["now"])
         r = reads.get(index, {})
         row_reads = {name: len(r.get(log, [])) for name, log in (("rng", "rng"), ("audio", "adc")) if logs[log]}
         if row_reads:

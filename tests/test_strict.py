@@ -688,6 +688,45 @@ def audio_trace(values):
 
 
 class CaptureImportTests(unittest.TestCase):
+    def test_control_keys_preserve_the_correct_hosts_effect_clock_reset(self):
+        trace = audio_trace([1, 2, 3, 4])
+        trace['frames'][2]['controls'] = {'effect_time_ms': 0}
+        cap = capture(input_sha=digest(trace))
+        cap['manifest']['backend'] = 'glorb-host-v1'
+        for f, now in zip(cap['frames'], [0, 23, 0, 23]):
+            f['renderer_clock'] = dict(millis=f['time_us'] // 1000, now=now)
+        original = from_capture(cap, bus='mapped', kind='port-host', label='original',
+                                trace=trace, origin_evidence=EVIDENCE)
+        wrong_trace = copy.deepcopy(trace)
+        wrong_trace['frames'][0]['values'] = [9]
+        wrong_trace['frames'][2].pop('controls')
+        wrong_cap = capture(input_sha=digest(wrong_trace), request='1' * 32)
+        wrong_cap['manifest']['backend'] = 'glorb-host-v1'
+        for f in wrong_cap['frames']:
+            f['renderer_clock'] = dict(millis=f['time_us'] // 1000, now=f['time_us'] // 1000)
+        wrong = from_capture(wrong_cap, bus='mapped', kind='port-host', label='wrong audio and clock',
+                             trace=wrong_trace, keys_from_trace=trace, origin_evidence=EVIDENCE,
+                             wrong_input=dict(input='audio', change='first value', replaces='right'))
+        self.assertEqual([f['now'] for f in wrong['frames']], [0, 23, 0, 23])
+        refused(self, controls(another_run(original), original, rerenders=[wrong]), 'rendered with a clock')
+        wrong_trace['frames'][2]['controls'] = {'effect_time_ms': 0}
+        wrong_cap['manifest']['input_sha256'] = digest(wrong_trace)
+        for f, source in zip(wrong_cap['frames'], cap['frames']):
+            f['renderer_clock'] = source['renderer_clock']
+        wrong = from_capture(wrong_cap, bus='mapped', kind='port-host', label='wrong audio only',
+                             trace=wrong_trace, keys_from_trace=trace, origin_evidence=EVIDENCE,
+                             wrong_input=dict(input='audio', change='first value', replaces='right'))
+        self.assertTrue(controls(another_run(original), original, rerenders=[wrong])['ok'])
+
+    def test_malformed_recorded_host_clocks_are_refused(self):
+        for clock in (None, {}, {'millis': 42}, {'millis': 0, 'now': '0'}):
+            cap = capture()
+            cap['manifest']['backend'] = 'glorb-host-v1'
+            for f in cap['frames']:
+                f['renderer_clock'] = clock
+            with self.subTest(clock=clock), self.assertRaisesRegex(LabError, 'renderer_clock'):
+                from_capture(cap, bus='mapped', kind='port-host', label='malformed', origin_evidence=EVIDENCE)
+
     def test_host_capture_without_recorded_clocks_is_incomplete(self):
         cap = capture()
         cap['manifest']['backend'] = 'glorb-host-v1'
