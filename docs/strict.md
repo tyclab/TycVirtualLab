@@ -32,8 +32,10 @@ Either side can be an oracle running original code, a port host build, a chip re
   channel and both values. `--out` includes the first 200 differences in JSON.
 - **Verdicts.** Order: invalid pairing → INCOMPLETE (2); INPUT-MISMATCH (3); DIFFERENT (1: a frame differs whose
   every input is recorded on both sides and equal, or shown unread with zero reads); DIFFERENT-INPUTS-UNRECORDED
-  (6: bytes differ, but every differing frame has an input that neither side records and no side shows unread,
-  listed in `differing_frames_inputs_unrecorded`; for example two chip recordings, which record no clock);
+  (6: bytes differ, no differing frame has every input known, and at least one differing frame has an input that
+  neither side records and no side shows unread, while none of its inputs is recorded on one side only or read
+  and recorded by neither; those frames are listed in `differing_frames_inputs_unrecorded`; for example two chip
+  recordings, which record no clock);
   INCOMPLETE (2: differences only in frames with an input recorded on one side only or read and recorded by
   neither, listed in `differing_frames_inputs_unknown`; unpaired or unkeyed frames, inputs not shown unread, reads
   nobody recorded, rows the telemetry join dropped (`source.telemetry.rows_without_record`)); UNINFORMATIVE (4:
@@ -76,7 +78,8 @@ Either side can be an oracle running original code, a port host build, a chip re
   `input_sha256`, `capture_sha256` and `request_id`. `--keys-from-trace` and `--frame-offset` are refused without
   `--wrong-input`. RNG and ADC read logs become `reads`; clock reads are not claimed (the millis() hook does not
   see loads of `strip.now`). `--trace` adds the supplied values as `audio` and is refused
-  unless the trace's digest equals the capture's `manifest.input_sha256`. `--order` and `--stage wled014:BRI`
+  unless the trace is the capture's input (`manifest.input_sha256` is the trace's digest, or for a board capture
+  the identity the board request derives from that trace). `--order` and `--stage wled014:BRI`
   (NeoPixelBusLg `(v·(bri+1))>>8`) or `--stage wled16:BRI` (WLED 16.0.1 `color_fade` video mode,
   `colors.cpp:73-100`) are named transforms recorded in the side; they are models, not executed code.
 - `tap-stream`: a tap v3 live recording (WSF2 frames, FCHK CRC-32, MSQ1 CRC-16) that starts before the device
@@ -127,7 +130,6 @@ UART buffer is full; the next record counts the drops.
 
 An unmodified factory image's wire recording has only recorder time and can pair by frame counter.
 It records no input, so a comparison with it reaches EXACT only when the other side shows every input unread;
-otherwise equal bytes end at EQUAL-INPUTS-UNRECORDED or at an earlier verdict of the order (INCOMPLETE when the
-other side records an input or shows a read).
+otherwise equal bytes end at EQUAL-INPUTS-UNRECORDED or at an earlier verdict of the order.
 A clock recorded only by the oracle leaves input coverage incomplete unless the read logs show zero clock reads
 in those frames. Time pairing needs the device's per-frame `millis()` and `strip.now`, for example from port telemetry.

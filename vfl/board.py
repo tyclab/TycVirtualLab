@@ -100,9 +100,8 @@ def prepare(args):
         trace = validate_trace(load_json(args.input))
         require(trace["input"] == ADC_INPUT, "board microphone input requires 64 chronological ESP32 ADC counts")
         require(all(not f.get("controls") for f in trace["frames"]), "board trace controls are unsupported; use pack/effect options")
-        packets = [f["values"] for f in trace["frames"]]
+        packets, provenance = trace_input(trace)
         require(len(packets) <= 500, "board input exceeds 500 frames")
-        provenance = {"source_trace_sha256": digest(trace), "source_timestamps_us": [f["time_us"] for f in trace["frames"]]}
     else:
         packets = [[args.mic] * 64 for _ in range(args.frames)]
         provenance = {"kind": "constant-adc", "value": args.mic}
@@ -205,6 +204,17 @@ def worker(request_path):
                         process.kill(); process.wait()
 
 
+def trace_input(trace):
+    """The packets and provenance a board request records for a supplied trace."""
+    return ([f["values"] for f in trace["frames"]],
+            {"source_trace_sha256": digest(trace), "source_timestamps_us": [f["time_us"] for f in trace["frames"]]})
+
+
+def input_identity(packets, provenance):
+    """A board capture's ``manifest.input_sha256``: it binds the packets and their provenance, not a trace digest."""
+    return digest({"packets": packets, "provenance": provenance})
+
+
 def normalize(request, observations):
     try:
         return _normalize(request, observations)
@@ -265,7 +275,7 @@ def _normalize(request, observations):
     profile_id = "exoy-one-qemu-v2-1"
     initial_assets = {a["role"]:a["sha256"] for a in request["assets"]
                       if a["role"] in {"flash", "firmware", "esp32-v3-rom.bin", "esp32-v3-rom-app.bin"}}
-    identities = {"input_sha256": digest({"packets":request["packets"],"provenance":request["input_provenance"]}),
+    identities = {"input_sha256": input_identity(request["packets"], request["input_provenance"]),
                   "profile_sha256": digest({"assets":request["assets"],"settings":request["settings"],"cpu_hz":request["cpu_hz"]}),
                   "experiment_sha256": digest({"device":request["device"],"packets":request["packets"],
                       "settings":request["settings"],"seed":request["seed"],"cpu_hz":request["cpu_hz"],

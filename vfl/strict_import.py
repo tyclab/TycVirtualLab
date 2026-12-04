@@ -84,8 +84,9 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
     The harness supplied each frame's time, so millis/now are injected inputs (``time_us // 1000``, the value the
     profile's scheduler boundary writes). RNG and ADC read logs become ``reads``; clock reads are not claimed, because
     the millis() hook does not see the effect's loads of strip.now. Supplied trace values become ``audio``; the trace
-    must be the capture's own input (its digest equals ``manifest.input_sha256``), otherwise the import is refused:
-    values of another trace are not what this run was given.
+    must be the capture's own input (``manifest.input_sha256`` is the trace's digest, or for a board capture the
+    identity the board request derives from that trace), otherwise the import is refused: values of another trace
+    are not what this run was given.
 
     Each row keeps ``rendered_ms``, the time the harness rendered it with. The side records ``keys_from`` and
     ``frame_offset``, the capture's digest and its run id, so a re-render control can be told from a relabel.
@@ -115,9 +116,11 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
             per[e["kind"]] = per.get(e["kind"], []) + [e["value"]]
     if trace is not None:
         require(len(trace["frames"]) == len(capture["frames"]), "trace and capture frame counts differ")
-        require(m.get("input_sha256") == digest(trace),
-                "the supplied trace is not the capture's input (its digest differs from manifest.input_sha256, or "
-                "the capture records none): its values cannot be recorded as the audio this run was given")
+        from .board import input_identity, trace_input  # the board producer binds packets and provenance
+        require(m.get("input_sha256") in (digest(trace), input_identity(*trace_input(trace))),
+                "the supplied trace is not the capture's input (manifest.input_sha256 is neither its digest nor "
+                "the board identity derived from it, or the capture records none): its values cannot be recorded "
+                "as the audio this run was given")
     if keys_from_trace is not None:
         require(len(keys_from_trace["frames"]) >= len(capture["frames"]) - frame_offset,
                 "the key trace is shorter than the capture")

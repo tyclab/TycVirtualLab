@@ -12,8 +12,9 @@ Verdict order: a pairing that is not valid (no exact renderer clock for time pai
 evidence, a counter not proven complete, or a boot-frame claim the side does not show, for frame pairing) gives
 INCOMPLETE whatever the bytes say. Then INPUT-MISMATCH (bytes from different inputs say nothing about the
 implementation), DIFFERENT (a frame differs whose every input is recorded on both sides and equal, or shown unread),
-DIFFERENT-INPUTS-UNRECORDED (bytes differ, but in every differing frame some input is recorded by neither side and
-not shown unread), INCOMPLETE (differences only in frames with an input recorded on one side only or read and
+DIFFERENT-INPUTS-UNRECORDED (bytes differ, no differing frame has every input known, and in at least one differing
+frame some input is recorded by neither side and not shown unread while none is recorded on one side only or read
+and recorded by neither), INCOMPLETE (differences only in frames with an input recorded on one side only or read and
 recorded by neither, frames not compared, inputs not observed, rows the telemetry join dropped), UNINFORMATIVE,
 EQUAL-INPUTS-UNRECORDED (every compared byte is equal, but in some frame an input is recorded by neither side and
 not shown unread: equal bytes do not show equal inputs), EXACT (every compared byte is equal and every input of

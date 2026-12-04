@@ -143,3 +143,27 @@ class BoardPrepareTests(unittest.TestCase):
         self.assertEqual(prepare(self.args)['packets'],[f['values'] for f in trace['frames']])
         trace['frames'][0]['controls']={'speed':1};write_json(path,trace)
         with self.assertRaisesRegex(LabError,'controls'):prepare(self.args)
+
+    def test_strict_import_takes_the_board_runs_own_trace_only(self):
+        # The board manifest binds packets and provenance, not the trace digest: the trace this run was prepared
+        # from must still import as its audio, and any other trace must be refused.
+        from vfl.board import prepare
+        from vfl.devices.exoy import smoke_trace
+        from vfl.strict_import import from_capture
+        path=Path(self.temp.name)/'trace.json';trace=smoke_trace(2)
+        write_json(path,trace);self.args.input=str(path)
+        prepared=prepare(self.args)
+        request,observed=BoardCaptureTests().fixture()
+        request['packets'],request['input_provenance']=prepared['packets'],prepared['input_provenance']
+        observed['request_sha256']=hashlib.sha256(canonical(request)+b'\n').hexdigest()
+        for i,frame in enumerate(observed['frames']):frame['adc']=list(request['packets'][i])
+        capture=normalize(request,observed)
+        self.assertNotEqual(capture['manifest']['input_sha256'],digest(trace))
+        side=from_capture(capture,bus='driver',kind='emulator',label='board',trace=trace,origin_evidence='test fixture')
+        self.assertEqual([f['audio'] for f in side['frames']],[f['values'] for f in trace['frames']])
+        self.assertIn('audio',side['inputs'])
+        for change in (lambda t:t.update(seed=t['seed']+1),
+                       lambda t:t['frames'][1]['values'].__setitem__(0,t['frames'][1]['values'][0]^1)):
+            foreign=copy.deepcopy(trace);change(foreign)
+            with self.assertRaisesRegex(LabError,"not the capture's input"):
+                from_capture(capture,bus='driver',kind='emulator',label='board',trace=foreign,origin_evidence='test fixture')
