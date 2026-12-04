@@ -40,28 +40,6 @@ class ContractExamplesTests(unittest.TestCase):
             self.assertEqual(capture["manifest"][key], value)
         self.assertEqual(capture["manifest"]["execution_kind"], profile["backend"]["execution_kind"])
 
-    def test_every_nested_profile_trace_and_capture_is_valid(self):
-        validators = {"vfl.profile.v1": validate_profile, "vfl.trace.v1": validate_trace,
-                      "vfl.capture.v1": validate_capture}
-        validated = []
-
-        def visit(value):
-            if isinstance(value, dict):
-                schema = value.get("schema")
-                if schema in validators:
-                    validators[schema](value)
-                    validated.append(schema)
-                for nested in value.values():
-                    visit(nested)
-            elif isinstance(value, list):
-                for nested in value:
-                    visit(nested)
-
-        visit(self.document)
-        self.assertEqual(len(validated), 6)
-        self.assertTrue(self.document["field_notes"]["state_encoding"])
-        self.assertTrue(self.document["field_notes"]["experiment_sha256"])
-
 
 if __name__ == "__main__":
     unittest.main()

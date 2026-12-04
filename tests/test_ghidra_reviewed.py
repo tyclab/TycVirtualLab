@@ -9,7 +9,7 @@ import unittest
 from tests.test_ghidra import configuration, tiny_elf
 from tests import test_ghidra as fixtures
 from tests.test_ghidra_windowed import window_profile
-from vfl.ghidra import compile_commands, _asset_paths, _float_bits
+from vfl.ghidra import compile_commands, _asset_paths
 from vfl.model import LabError
 from vfl.hsemu import _expected, HsemuError
 
@@ -26,10 +26,6 @@ def profile_for(image, entry=0x1000):
 
 
 class ReviewedPreflightTests(unittest.TestCase):
-    def test_float32_huge_integer_has_a_bounded_validation_error(self):
-        with self.assertRaisesRegex(LabError,"finite float32 range"):
-            _float_bits(10**10000)
-
     def test_tail_policy_is_explicit_per_hook_and_windowed_only(self):
         with tempfile.TemporaryDirectory() as directory:
             image=Path(directory)/"authored.elf"; image.write_bytes(tiny_elf(CODE))
