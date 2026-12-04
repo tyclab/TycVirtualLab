@@ -502,15 +502,22 @@ def from_run_whole(run, *, channel, label, leds, origin="first transmission of t
     run = Path(run)
     records = [json.loads(x) for x in (run / "wire-frames.jsonl").read_text().splitlines() if x.strip()]
     data = (run / f"wire-ch{channel}.bin").read_bytes()
-    rows, missing, k = [], 0, 0
+    rows, missing, k, covered = [], 0, 0, 0
     for r in records:
         if r.get("ch") != channel:
             continue
+        if "offset" in r:
+            offset, size = r["offset"], r.get("bytes")
+            require(type(offset) is int and type(size) is int and size >= 0
+                    and offset == covered and offset + size <= len(data),
+                    "wire binary coverage has a gap, overlap or out-of-range record")
+            covered += size
         if "offset" in r and r.get("bytes") == 3 * leds:
             rows.append(dict(frame=k, rgb=data[r["offset"]:r["offset"] + r["bytes"]].hex(), guest_ns=r.get("start_ns")))
         else:
             missing += 1
         k += 1
+    require(covered == len(data), "wire binary coverage leaves bytes without a metadata record")
     doc = dict(schema=SCHEMA, leds=leds, order="GRB", inputs=[],
                source=dict(kind="emulator", label=label, transforms=[], undecoded=missing),
                time=dict(source="none", exact=False, units="guest time not recorded as renderer input"),

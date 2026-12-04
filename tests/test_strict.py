@@ -1166,6 +1166,20 @@ class S3TapTests(unittest.TestCase):
 
 
 class RunWholeTests(unittest.TestCase):
+    def test_wire_metadata_must_cover_every_binary_byte_once(self):
+        records = [dict(ch=0, offset=3 * i, bytes=3) for i in range(3)]
+        variants = [records[:i] + records[i + 1:] for i in range(3)]
+        variants += [[records[0], records[0], records[2]],
+                     [records[0], dict(ch=0, offset=2, bytes=3), records[2]],
+                     [*records, dict(ch=0, offset=9, bytes=3)]]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'wire-ch0.bin').write_bytes(bytes(range(9)))
+            for rows in variants:
+                (tmp / 'wire-frames.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))
+                with self.subTest(rows=rows), self.assertRaisesRegex(LabError, 'binary coverage'):
+                    from_run_whole(tmp, channel=0, label='wire', leds=1, origin_evidence=EVIDENCE)
+
     def test_run_whole_needs_origin_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
