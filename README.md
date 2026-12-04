@@ -1,8 +1,8 @@
 # TycVirtualLab
 
-TycVirtualLab runs reproducible firmware experiments, captures LED buffers and
-internal state, compares independent implementations, and displays captures in an
-offline viewer. Its command is `tycvl`.
+The `tycvl` CLI captures LED buffers and internal state, compares runs and displays
+captures offline. Check repeatability on Exoy QEMU by running the same request twice
+and comparing the captures with `tycvl compare --repeat`.
 
 The shareable project includes device setup for HyperCube, Exoy ONE and GLORB,
 version-pinned address maps, input adapters, execution engines and validation tools.
@@ -63,10 +63,9 @@ still differs from the chip; `glorb-audio` accepts PCM at its declared routine b
 
 See [device details](docs/devices.md) and the [measured audio workflow](docs/calibration.md).
 
-`tycvl strict` compares an oracle, a port host build and chip recordings frame by frame under the same
-recorded inputs: pairing only by recorded clock values or by frame counter from a named origin, never by a fitted
-offset; every differing byte listed; planted-fault and wrong-input controls that must fail. See
-[strict comparison](docs/strict.md).
+`tycvl strict` pairs frames by recorded clock values or counters from a common origin.
+Matching bytes can yield `EXACT` with inputs unrecorded on both sides. Use `--controls`
+for a planted fault and `--rerender` to supply a wrong-input run. See [strict comparison](docs/strict.md).
 All commands can also be invoked as `python3 -m vfl` from a checkout.
 
 ## Framework quick start

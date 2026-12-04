@@ -86,7 +86,7 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(main(arguments),1 if failed else 0)
             self.assertEqual(json.loads(output.getvalue())['failed'],failed)
 
-    def test_device_inventory_and_measured_audio_cli(self):
+    def test_device_inventory_and_calibration_cli_with_authored_observations(self):
         devices=json.loads(self.cli("device", "list").stdout)
         self.assertIn("hypercube", [d["id"] for d in devices])
         effects=json.loads(self.cli("device", "effects", "hypercube").stdout)
@@ -102,8 +102,8 @@ class CliTests(unittest.TestCase):
         self.cli("calibration", "fit", observed, "--out", calibration)
         self.cli("tone", "--calibration", calibration, "--out", self.directory/"missing-scale.json", expected=2)
         self.cli("tone", "--seconds", .05, "--calibration", calibration, "--adc-full-scale-mv", 1000,
-                 "--allow-out-of-range", "--out", self.directory/"measured.json")
-        trace=load_json(self.directory/"measured.json")
+                 "--allow-out-of-range", "--out", self.directory/"tone.json")
+        trace=load_json(self.directory/"tone.json")
         self.assertEqual(trace["input"]["channels"], 1)
         self.assertEqual(trace["provenance"]["adc"]["full_scale_mv"], 1000)
         self.cli("tone", "--seconds", .03, "--calibration", calibration, "--adc-full-scale-mv", 1000,

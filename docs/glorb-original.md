@@ -67,12 +67,11 @@ original functions is not evidence that the recovered source is already equal.
 
 ## PCM and FFT routine measurements
 
-`tycvl device glorb-audio` measures the deployed GLORB.1.3 application (`ba2decaa…`)
-and WLED fleet builds 2611200 (`e73a39c5…`), 2611201 (`7305917c…`) and
-2611202 (`0f5f59f8…`). The renderer above uses a different debug build. Supply
-one or more standalone application images, an ESP32-S3 bootloader compatible with the 8 MiB flash layout, Espressif
-QEMU with `esp32s3` machine support, its ROM directory, and Python-enabled
-Xtensa GDB. The command checks the full application identity before execution.
+`tycvl device glorb-audio` accepts GLORB.1.3 and WLED builds 2611200, 2611201 and
+2611202 by application SHA-256. The renderer above uses a separate debug build.
+Supply one or more standalone application images, an ESP32-S3 bootloader for the
+8 MiB flash layout, Espressif QEMU with `esp32s3` support, its ROM directory and
+Python-enabled Xtensa GDB. [Supported application hashes](../vfl/devices/glorb_audio.py).
 
 ```sh
 tycvl device glorb-audio --firmware factory.bin fleet-2611200.bin fleet-2611201.bin fleet-2611202.bin \
@@ -135,9 +134,9 @@ Startup history remains unmatched: Wi-Fi stop/deinit completes at 2407 ms in
 the model and 3000/2998 ms on chip. The diagnostic changes the earlier A2 image
 and covers only 16 KB, so it does not close the original longer, two-cache-mode
 platform comparison. WLED's watchdog timeout remains its default 0; the normal
-ADC/eFuse-dependent info path is also unvalidated. Both original bench images
-were digest-restored after the measurement. Exact probe source, executable and
-image hashes, controls and limits are in the external model's linked report.
+ADC/eFuse-dependent info path is also unvalidated. The restore receipt ends with
+a matching flash digest and a reset request for each bench board. The linked report
+lists the probe's source, executable and image hashes, controls and limits.
 The known-input probe's measured flash image remains retained, but cleanup
 removed its original ELF. Application and boot binaries were recovered exactly
 from that image; the recorded ELF hash is not a retained ELF or a replacement

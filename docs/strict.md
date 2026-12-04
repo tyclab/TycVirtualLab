@@ -1,8 +1,7 @@
 # Strict comparison
 
-`tycvl strict` compares two `vfl.strict-frames.v1` sides: an oracle (the original code run in Ghidra or QEMU),
-a port host build, a chip recording or an emulator run. It answers one question: given the same recorded
-inputs, are the output bytes identical?
+`tycvl strict` compares output bytes from two `vfl.strict-frames.v1` sides paired by recorded keys.
+Either side can be an oracle running original code, a port host build, a chip recording, an emulator run or a prediction.
 
 ## Rules
 
@@ -20,15 +19,15 @@ inputs, are the output bytes identical?
   recorded on one side only is accepted only if a side shows the code's reads of that kind (`reads`) and every side
   that shows them shows none in that frame. A read that neither side records blocks EXACT. An input that neither
   side records and no side shows unread is unknown: equal bytes stay EXACT, but differing bytes cannot be called
-  DIFFERENT (see the verdicts). Inputs neither side records are printed with every result.
+  DIFFERENT (see the verdicts). The result lists inputs recorded by neither side in `unrecorded_inputs`.
 - **Relabelled sides are controls only.** A side whose keys come from another trace (`keys_from`) or whose frames
   are relabelled by a frame offset (`frame_offset`) must declare `source.wrong_input`; the comparator refuses such a
   side as a comparison side and uses it only with `--rerender`.
 - **Windows are rules.** `--window FIRST LAST` needs `--window-reason`: the rule and its evidence (for example a
   boot transition from the configured transition time and the measured frame period). Every frame the window
   excludes that both sides hold is listed with its number of differing bytes.
-- **Exact bytes.** Every differing byte is listed with frame, LED, channel and both values (`--diffs FILE` writes
-  the full list as TSV).
+- **Byte differences.** `--diffs FILE` writes every differing byte in the compared pairs to TSV with frame, LED,
+  channel and both values. `--out` includes the first 200 differences in JSON.
 - **Verdicts.** Order: invalid pairing → INCOMPLETE (2); INPUT-MISMATCH (3); DIFFERENT (1: a frame differs whose
   every input is recorded on both sides and equal, or shown unread with zero reads); DIFFERENT-INPUTS-UNRECORDED
   (6: bytes differ, but every differing frame has an input that neither side records and no side shows unread,
@@ -53,11 +52,11 @@ inputs, are the output bytes identical?
     that carry the declared change count: for a wrong clock, frames rendered with another clock; for rng or audio,
     frames whose value differs; for a wrong history, every frame with a clock on the replaced side. A re-render
     that also changes an undeclared input is refused. A control fails as required only when, on the counted frames,
-    the declared input's mismatches or the differing bytes grow; unpaired frames do not count. A verified re-render
-    that changes nothing is reported as independence from that input.
+    the declared input's mismatches or the differing bytes grow. `independent_of` lists the input kind when
+    a valid re-render reports zero changed output frames among those counted.
 
-  An EXACT whose planted fault and at least one wrong-input control did not both fail as required exits 5; any
-  other verdict keeps its own exit code.
+  With `--controls`, EXACT exits 5 unless the planted fault and at least one wrong-input control fail as required.
+  Without `--controls`, EXACT exits 0.
 
 ## Importers
 
@@ -115,16 +114,8 @@ records the tolerance. Rows without a record are dropped and counted, and a nonz
 whose `millis()` moved during the render gets no `millis` key. Records are dropped, never queued, when the device's
 UART buffer is full; the next record counts the drops.
 
-## What it replaces
-
-Earlier tools aligned recordings by a fitted offset (cosine similarity over a time shift, a best constant frame
-offset, a per-frame clock search on the cube) or by index from an arbitrary window start, and most stopped at
-the first difference. Those results are fitted. A strict result needs a recorded key and names its origin.
-
 ## Limits
 
-A chip running an unmodified factory image records no clock of its own. Its frames pair only by frame counter,
-and the renderer's clock stays an input recorded on the oracle side only: such results are INCOMPLETE however
-many frames are equal. A wrong-clock re-render that changes no compared frame is evidence that the output does
-not depend on the clock in that window; it does not turn the verdict into EXACT. Pairing by time needs the
-device's own per-frame `millis()` and `strip.now`, for example from port telemetry.
+An unmodified factory image's wire recording has only recorder time and can pair by frame counter.
+A clock recorded only by the oracle leaves input coverage incomplete unless the read logs show zero clock reads
+in those frames. Time pairing needs the device's per-frame `millis()` and `strip.now`, for example from port telemetry.

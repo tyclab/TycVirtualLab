@@ -91,11 +91,3 @@ The [measured path adapter](calibration.md) offers an alternative response fitte
 to private tone observations, with per-frame warmup, spectral-range and amplitude
 diagnostics. Neither model identifies the original analog circuit from firmware
 alone.
-
-## Future extensions
-
-A future typed read tape should specify clock, ADC and RNG observations in one
-ordered stream, including initialization and callback scheduling, with explicit
-exhaustion and leftover-input rules. Heterogeneous input channels and replay/time
-alignment also need versioned contracts. They are not implied by the existing
-`replay` execution label or the current frame trace schema.
