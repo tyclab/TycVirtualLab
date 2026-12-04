@@ -72,7 +72,7 @@ Either side can be an oracle running original code, a port host build, a chip re
 `tycvl strict-import`:
 
 - Every importer needs `--origin-evidence`; no importer supplies a default text for it.
-- `capture`: a completed `vfl.capture.v1`. Scheduled harness times supply `millis`/`now`; GLORB host captures use their recorded renderer clocks and cannot claim exact time without them; each clocked row also keeps `rendered_ms` and `rendered_now`, and the side records `keys_from`, `frame_offset`, `profile_sha256`,
+- `capture`: a completed `vfl.capture.v1`. Scheduled harness times supply `millis`/`now`; GLORB host captures use their recorded renderer clocks and cannot claim exact time without them; board display times remain `display_us` with their clock source retained and no exact renderer clock; each clocked row also keeps `rendered_ms` and `rendered_now`, and the side records `keys_from`, `frame_offset`, `profile_sha256`,
   `input_sha256`, `capture_sha256` and `request_id`. `--keys-from-trace` and `--frame-offset` are refused without
   `--wrong-input`. RNG and ADC read logs become `reads`; clock reads are not claimed (the millis() hook does not
   see loads of `strip.now`). `--trace` adds the supplied values as `audio` and is refused

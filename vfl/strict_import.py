@@ -82,7 +82,8 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
     """A completed TycVirtualLab ``vfl.capture.v1`` (original code in Ghidra/QEMU, or a host build).
 
     Scheduled harness time supplies millis/now unless a host records its separate renderer clocks; older GLORB
-    captures without those clocks cannot claim exact time. RNG and ADC read logs become ``reads``; clock reads are not claimed, because
+    captures without those clocks and board captures with only derived display time cannot claim exact time.
+    RNG and ADC read logs become ``reads``; clock reads are not claimed, because
     the millis() hook does not see the effect's loads of strip.now. Supplied trace values become ``audio``; the trace
     must be the capture's own input (``manifest.input_sha256`` is the trace's digest; for a capture of the board
     backend it is the identity the board request derives from that trace), otherwise the import is refused: values
@@ -101,6 +102,8 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
     origin_evidence = _evidence(origin_evidence, "a capture import")
     m = capture["manifest"]
     exact_clock = m["backend"] != "glorb-host-v1" or all("renderer_clock" in f for f in capture["frames"])
+    if m["backend"] == "qemu-esp32-board":
+        exact_clock = False
     spec = next((b for b in capture["buses"] if b["id"] == bus), None)
     require(spec is not None, f"capture has no bus {bus}")
     require(type(frame_offset) is int and frame_offset >= 0, "frame_offset must be >= 0")
@@ -142,6 +145,8 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
         label_index = index - frame_offset
         t = keys_from_trace["frames"][label_index]["time_us"] if keys_from_trace is not None else f["time_us"]
         row = dict(frame=label_index, rgb=data.hex())
+        if not exact_clock:
+            row["display_us"] = f["time_us"]
         if exact_clock:
             clock = f.get("renderer_clock", dict(millis=f["time_us"] // 1000, now=f["time_us"] // 1000))
             row.update(millis=t // 1000 if keys_from_trace is not None else clock["millis"],
@@ -170,6 +175,8 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
                   capture_sha256=digest(capture), request_id=m.get("request_id"),
                   bus=bus, transforms=transforms, keys_from=keys_from, frame_offset=frame_offset,
                   limitations=m.get("limitations", [])[:8])
+    if "clock" in m:
+        source["clock"] = m["clock"]
     if wrong_input is not None:
         source["wrong_input"] = dict(wrong_input, frame_offset=frame_offset,
                                      keys="correct trace" if keys_from_trace is not None else "capture")
