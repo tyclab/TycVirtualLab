@@ -3,6 +3,7 @@
 import gzip
 import hashlib
 import io
+import os
 import re
 import tarfile
 from pathlib import Path
@@ -26,7 +27,12 @@ def source_files(root):
     root = Path(root).resolve()
     require((root / "pyproject.toml").is_file(), "source root must contain pyproject.toml")
     files, errors = [], []
-    for path in sorted(root.rglob("*")):
+    def paths():
+        for directory, dirs, names in os.walk(root, onerror=lambda e: errors.append(f"cannot enumerate source directory: {e}")):
+            dirs[:] = [d for d in dirs if d not in {".git", "__pycache__", ".pytest_cache", ".venv"}
+                       and not d.endswith(".egg-info")]
+            yield from (Path(directory) / name for name in dirs + names)
+    for path in sorted(paths()):
         relative = path.relative_to(root)
         parts = relative.parts
         if any(part in {".git", "__pycache__", ".pytest_cache", ".venv"} or part.endswith(".egg-info") for part in parts):
@@ -115,7 +121,7 @@ def _checked_sources(root, *, require_manifest=False):
             require(not extra, "source files are absent from manifest: " + ", ".join(extra))
             changed = [name for name in actual if declared[name] != actual[name]]
             require(not changed, "source manifest hash mismatch: " + ", ".join(changed))
-            verified = True
+            verified = not errors
         except (LabError, OSError) as exc:
             errors.append(f"invalid source manifest: {exc}")
     elif require_manifest:

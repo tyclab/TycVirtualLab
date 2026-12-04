@@ -12,6 +12,26 @@ from vfl.release import audit, export_source, verify_source
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_unreadable_directory_cannot_pass_or_export(self):
+        blocked = self.root / 'docs'
+        scandir = os.scandir
+        def scan(path):
+            if Path(path) == blocked:
+                raise PermissionError(13, 'Permission denied', str(path))
+            return scandir(path)
+        with patch('os.scandir', side_effect=scan):
+            report = audit(self.root)
+            self.assertFalse(report['clean'])
+            self.assertTrue(any('Permission denied' in e for e in report['errors']))
+            with self.assertRaisesRegex(LabError, 'Permission denied'):
+                export_source(self.root, self.directory / 'blocked.tar.gz')
+            self.assertFalse((self.directory / 'blocked.tar.gz').exists())
+        self.install_manifest()
+        with patch('os.scandir', side_effect=scan):
+            report = verify_source(self.root)
+            self.assertFalse(report['clean'])
+            self.assertFalse(report['manifest']['verified'])
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
