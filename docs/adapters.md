@@ -4,9 +4,12 @@ An adapter reads a request and writes a capture. Use the [request and response e
 
 Profile and asset keys are closed sets: use their `metadata` objects for private
 annotations, and `backend.options` for adapter-specific configuration.
+Keep effect selection, palette, brightness, speed and other experiment settings in `profile.settings`; `backend` options are not part of `experiment_sha256`, so two implementations can be compared under the same settings. An adapter must reject unsupported settings or controls rather than silently ignore them.
 Environment additions are local
 configuration and remain private. List ROM, relevant initialization files and executable helpers as assets when
 they affect reproducibility, not just the main application image.
+
+`geometry.mask` is display only: it does not prove that the backend discarded writes or returned black on reads. If an effect reads previous pixels, implement the hole semantics in the adapter.
 
 ```sh
 python3 -m vfl validate ../experiment/profile.json
@@ -15,8 +18,7 @@ python3 -m vfl run ../experiment/profile.json ../experiment/input.json --out ../
 python3 -m vfl verify-run ../experiment/run
 ```
 
-Copy `request_id` and the three identity fields into the returned capture's
-`manifest` **from this request**. The runner rejects missing or conflicting values.
+Copy `request_id` and the three `identities` fields (`input_sha256`, `profile_sha256`, `experiment_sha256`) into the returned capture's `manifest` **from this request**. The runner rejects missing or conflicting values.
 This freshness handshake is not a security boundary against a malicious adapter.
 
 Each external request carries a fresh nonce and input/configuration hashes. The

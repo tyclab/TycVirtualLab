@@ -15,8 +15,10 @@ python3 -m vfl board exoy-one --qemu /path/to/qemu/bin/qemu-system-xtensa \
 python3 -m vfl verify-run ../experiment/board-a
 ```
 
+`--mic` (default 1850) supplies the startup ADC reads and, without `--input`, every scene sample. These are raw ADC counts, not loudness: the image's initialized DSP baseline is 1400 counts, so an offset of 2048 can produce a nonzero level even for zero PCM.
+
 Repeat the same
-request into a fresh directory and use `tycvl compare` to check bytes, state and
+request into a fresh directory and use `python3 -m vfl compare` to check bytes, state and
 timing. For the second run, change the output directory to `../experiment/board-b`.
 
 ```sh

@@ -30,7 +30,7 @@ Below-baseline responses are clamped to zero gain. This can bias noisy weak
 responses upward; retain signed differences and baseline uncertainty in the
 private measurement audit. The current boolean censor flag does not encode
 which clipping endpoint supplied the bound. Keep that direction in the original
-observations rather than treating a censored prediction as an estimate. The caller must preserve the corresponding censor flags.
+observations rather than treating a censored prediction as an estimate. When converting endpoint readings with `vfl.calibration.piecewise_convert`, preserve the corresponding censor flags.
 
 Physical calibration data belongs in a private model configuration and provenance.
 Profile provenance and coefficients remain in the

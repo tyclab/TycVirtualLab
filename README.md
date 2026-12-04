@@ -59,5 +59,14 @@ establish source integrity, not publisher authenticity, and do not inspect Git
 history. Nothing is uploaded or published by these commands.
 
 Before a push to this public repository, scan the Git history with `gitleaks git --redact`.
-Keep the Nix output link outside this checkout: source auditing rejects symlinks.
+`nix build` puts a `result` link into the checkout; build with `nix build --out-link ../experiment/nix-result`, because source auditing rejects symlinks.
 Optional tests with local vendor firmware belong in a separate private workspace.
+
+## Test before a push
+
+```sh
+make check
+nix flake check
+```
+
+`make check` runs the unit tests and the source audit. It skips the Ghidra integration tests unless `TYCVL_GHIDRA_INTEGRATION=1` is set with Ghidra configured, the viewer decoding test without Node and the GLORB native checks without a C++ compiler. `nix flake check` runs the package tests with Node and a C++ compiler, plus the pinned Ghidra integration tests of `tests/test_ghidra*.py`. No vendor firmware is needed.
