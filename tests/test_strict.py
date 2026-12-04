@@ -697,6 +697,11 @@ class CaptureImportTests(unittest.TestCase):
                          (["millis", "now", "rng", "audio"], [[1], [2], [3], [4]]))
         with self.assertRaisesRegex(LabError, "not the capture's input"):
             from_capture(run, bus="mapped", kind="oracle", label="o", trace=other, origin_evidence=EVIDENCE)
+        # The board identity belongs to board captures: on any other capture it binds nothing.
+        from vfl.board import input_identity, trace_input
+        forged = capture(input_sha=input_identity(*trace_input(other)))
+        with self.assertRaisesRegex(LabError, "not the capture's input"):
+            from_capture(forged, bus="mapped", kind="oracle", label="o", trace=other, origin_evidence=EVIDENCE)
         unbound = capture(input_sha=digest(trace))
         del unbound["manifest"]["input_sha256"]  # a capture that does not say what it was given
         with self.assertRaisesRegex(LabError, "not the capture's input"):
