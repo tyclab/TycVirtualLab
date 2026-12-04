@@ -503,8 +503,15 @@ def _collect_coverage_case(profile, trace, commands, output, output_tags, state_
             and engine.get("version") and engine.get("language", "").startswith("Xtensa:"), "coverage engine identity differs")
     require(len(capture["events"]) == capture["manifest"]["completion"]["stubs"], "coverage instrumentation is incomplete")
     read_counts = {kind: 0 for kind in ("adc", "clock", "rng")}
+    observers = {item["id"]: item["address"] for item in config.get("observations", [])}
     for event in capture["events"]:
         kind = event["kind"]
+        if event.get("operation") == "observe-entry":
+            address = observers.get(event.get("observer_id"))
+            require(kind == "control" and address is not None and event.get("value") == address
+                    and event.get("entrypoint") == hex(address)
+                    and event.get("source") == "executed-instruction-observer",
+                    "instruction observer_id or entrypoint differs from configured address")
         if kind in read_counts: read_counts[kind] += 1
         if kind == "adc":
             require(event["frame"] >= 0, "ADC read before frame input")

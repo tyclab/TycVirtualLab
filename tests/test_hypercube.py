@@ -18,8 +18,8 @@ from vfl.model import LabError, file_digest, load_json
 from tests.test_ghidra import tiny_elf
 
 
-def malformed_observer_output(argv, cwd, stdout, stderr, *args, **kwargs):
-    """Authored child protocol: collection succeeds, but the entry observer has no ID."""
+def campaign_output(argv, cwd, stdout, stderr, *args, observer=None, **kwargs):
+    """Authored child protocol with caller-supplied observer fields."""
     Path(stdout).write_text('Synthetic protocol; no emulator execution.\n')
     Path(stderr).write_text('')
     for i, word in enumerate(argv):
@@ -39,6 +39,8 @@ def malformed_observer_output(argv, cwd, stdout, stderr, *args, **kwargs):
         event = dict(kind='control', sequence=0, frame=0, phase='frame',
                      time_us=request['trace']['frames'][0]['time_us'], call_site='authored-fixture',
                      operation='observe-entry', source='executed-instruction-observer')
+        if observer is not None:
+            event.update(observer(config))
         lines = ['E binding ' + json.dumps(binding), 'E instrumentation ' + json.dumps(instrumentation),
                  'E event ' + json.dumps(event)]
         for line in raw.decode().splitlines():
@@ -56,20 +58,51 @@ def malformed_observer_output(argv, cwd, stdout, stderr, *args, **kwargs):
 
 
 class HyperCubeSetupTests(unittest.TestCase):
-    def test_campaign_postprocessing_errors_are_failed_cases(self):
+    def test_campaign_requires_the_configured_observer_entrypoint(self):
+        from functools import partial
         from vfl.devices import exoy
-        for module, case in ((cube, 'fx-5'), (exoy, 'p0-e0')):
+        for module, case, observer_id in ((cube, 'fx-5', 'fx-5'), (exoy, 'p0-e0', 'pack-0')):
+            for entrypoint in (False, True):
+                def observer(config):
+                    address = next(o['address'] for o in config['observations'] if o['id'] == observer_id)
+                    return dict(observer_id=observer_id, value=address, **({'entrypoint': hex(address)} if entrypoint else {}))
+                out = Path(self.temp.name) / (module.__name__ + str(entrypoint))
+                with self.subTest(device=module.__name__, entrypoint=entrypoint), \
+                     patch.object(module, '_verify_elf', return_value=(self.elf, file_digest(self.elf))), \
+                     patch.dict(cube.ROM_SOURCES, {file_digest(self.rom): 'Authored test ROM.'}), \
+                     patch('vfl.runner.run_process', side_effect=partial(campaign_output, observer=observer)):
+                    report = module.run_coverage(self.elf, self.rom if module is cube else None, out,
+                        case_ids=[case], frames=1, batch_size=1, headless=sys.executable,
+                        settings={'sound_reactive': False} if module is exoy else None)
+                    self.assertEqual((report['passed'], report['failed']), (1, 0) if entrypoint else (0, 1))
+                    if not entrypoint:
+                        self.assertIn('observer', report['cases'][0]['error'])
+
+    def test_campaign_postprocessing_errors_are_failed_cases(self):
+        from functools import partial
+        from vfl.devices import exoy
+        for module, case, observer_id in ((cube, 'fx-5', 'fx-5'), (exoy, 'p0-e0', 'pack-0')):
             out = Path(self.temp.name) / module.__name__
+            collect = module._collect_coverage_case
+            def after_collection(*args, **kwargs):
+                capture = collect(*args, **kwargs)
+                next(e for e in capture['events'] if e.get('operation') == 'observe-entry').pop('observer_id')
+                return capture
+            def observer(config):
+                address = next(o['address'] for o in config['observations'] if o['id'] == observer_id)
+                return dict(observer_id=observer_id, value=address, entrypoint=hex(address))
             with self.subTest(device=module.__name__), \
                  patch.object(module, '_verify_elf', return_value=(self.elf, file_digest(self.elf))), \
                  patch.dict(cube.ROM_SOURCES, {file_digest(self.rom): 'Authored test ROM.'}), \
-                 patch('vfl.runner.run_process', side_effect=malformed_observer_output):
+                 patch.object(module, '_collect_coverage_case', side_effect=after_collection), \
+                 patch('vfl.runner.run_process', side_effect=partial(campaign_output, observer=observer)):
                 report = module.run_coverage(self.elf, self.rom if module is cube else None, out,
                     case_ids=[case], frames=1, batch_size=1, headless=sys.executable,
                     settings={'sound_reactive': False} if module is exoy else None)
+                self.assertIn('observer_id', report['cases'][0]['error'])
+                self.assertEqual(report['cases'][0]['frames'], 1)
                 self.assertEqual((report['passed'], report['failed'], report['executed']), (0, 1, 0))
                 self.assertEqual(report['cases'][0]['status'], 'failed')
-                self.assertIn('observer_id', report['cases'][0]['error'])
                 self.assertEqual(load_json(out / 'campaign.json'), report)
 
     def setUp(self):

@@ -309,7 +309,11 @@ def _collect_coverage_case(profile, trace, commands, output, output_tags, state_
     observers = {item["id"]: item["address"] for item in config["observations"]}
     for event in capture["events"]:
         if event.get("operation") == "observe-entry":
-            require(event.get("value") == observers.get(event.get("observer_id")) and event.get("source") == "executed-instruction-observer", "unexpected observer event")
+            address = observers.get(event.get("observer_id"))
+            require(event["kind"] == "control" and address is not None and event.get("value") == address
+                    and event.get("entrypoint") == hex(address)
+                    and event.get("source") == "executed-instruction-observer",
+                    "instruction observer_id or entrypoint differs from configured address")
     expected_settings = copy.deepcopy(profile["settings"])
     for frame, input_frame in zip(capture["frames"], trace["frames"]):
         expected_settings.update(input_frame.get("controls", {}))
