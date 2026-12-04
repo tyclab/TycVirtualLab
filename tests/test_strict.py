@@ -530,6 +530,14 @@ class RerenderVerificationTests(unittest.TestCase):
         right["source"]["request_id"] = wrong["source"]["request_id"] = "r" * 32
         refused(self, controls(side(), right, rerenders=[wrong]), "request_id")
 
+    def test_missing_control_run_id_is_not_a_separate_render(self):
+        right = side("port-host")
+        right["source"]["request_id"] = "1" * 32
+        wrong = rerendered(flip(side("port-host"), 5, 2, 3))
+        refused(self, controls(side(), right, rerenders=[wrong]), "request_id")
+        wrong["source"]["request_id"] = "2" * 32
+        self.assertTrue(controls(side(), right, rerenders=[wrong])["ok"])
+
     def test_renderer_and_output_path_must_match(self):
         for field, value in (("execution_kind", "other"), ("profile_sha256", "another preset"), ("bus", "other"),
                              ("transforms", ["order RGB->GRB"])):

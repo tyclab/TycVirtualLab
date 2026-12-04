@@ -470,7 +470,7 @@ def _rendered_clock(frame):
 
 def _rerender_problems(original, wrong):
     """Why ``wrong`` is not shown to be a separate render, by the renderer and output path of the side it replaces,
-    on another input: a relabel or an edited copy of a side is not a control."""
+    on another input, according to the side's declarations."""
     o, s = original["source"], wrong["source"]
     if s.get("wrong_input") is None:
         return ["it declares no source.wrong_input"]
@@ -480,8 +480,8 @@ def _rerender_problems(original, wrong):
         if o.get(f) is None or s.get(f) is None or o.get(f) == s.get(f):
             problems.append(f"source.{f} is not recorded on both sides or is equal ({s.get(f)!r}): no evidence of a "
                             f"separate render on another input")
-    if o.get("request_id") is not None and o.get("request_id") == s.get("request_id"):
-        problems.append(f"source.request_id {s['request_id']} is the replaced side's: the same run")
+    if o.get("request_id") is not None and (not s.get("request_id") or o["request_id"] == s["request_id"]):
+        problems.append("source.request_id is missing or is the replaced side's: no separate run recorded")
     return problems
 
 
