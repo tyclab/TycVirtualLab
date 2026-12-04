@@ -80,7 +80,8 @@ def source_files(root):
                                 and {"frequency_hz", "values"} <= set(row) for row in data))
             raw_fit = isinstance(data, dict) and ( {"observations", "baseline", "input_peak"} <= set(data)
                        or {"knots", "baseline", "input_peak"} <= set(data))
-            if ((isinstance(schema, str) and (schema in private_schemas or schema.startswith("tycvl.board.")))
+            if ((isinstance(schema, str) and (schema in private_schemas or schema.startswith(("tycvl.board.",
+                    "vfl.strict-frames.", "vfl.strict-comparison.", "vfl.strict-controls.", "vfl.glorb-audio."))))
                     or raw_observations or raw_fit):
                 errors.append(f"experiment data is not source: {relative}")
                 continue

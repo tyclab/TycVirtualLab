@@ -110,6 +110,17 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(audit(self.root)['clean'])
         path.unlink()
 
+    def test_strict_and_glorb_audio_reports_are_not_source(self):
+        for schema in ('vfl.strict-frames.v1', 'vfl.strict-comparison.v1', 'vfl.strict-comparison.v2',
+                       'vfl.strict-controls.v1', 'vfl.strict-controls.v2', 'vfl.glorb-audio.v1'):
+            path = self.put('docs/data.json', json.dumps({'schema': schema}))
+            with self.subTest(schema=schema):
+                self.assertFalse(audit(self.root)['clean'])
+                with self.assertRaisesRegex(LabError, 'experiment data is not source'):
+                    export_source(self.root, self.directory / 'blocked.tar.gz')
+                self.assertFalse((self.directory / 'blocked.tar.gz').exists())
+            path.unlink()
+
     def test_manifest_detects_changed_missing_and_unlisted_sources(self):
         self.install_manifest()
         path = self.root / "README.md"
