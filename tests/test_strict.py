@@ -10,7 +10,7 @@ from pathlib import Path
 
 from vfl import telemetry
 from vfl.cli import main
-from vfl.model import LabError
+from vfl.model import LabError, digest
 from vfl.strict import MIN_GAP_MS, compare, controls, exit_code, lines, planted_ok, validate
 from vfl.strict_import import (_crc16, _fade_video, from_capture, from_run_whole, from_s3tap_blob, from_tap_stream,
                                outstage)
@@ -306,6 +306,17 @@ class UnrecordedInputTests(unittest.TestCase):
         for f in left["frames"]:
             f.pop("reads")
         self.assertEqual(compare(left, right)["equal_frames_inputs_unrecorded"], dict(frames=8, inputs=["rng"]))
+        # A declared input is recorded whatever its value: an empty list of draws or values, and the clock value 0
+        # of frame 0, are recorded and equal, under both pairings.
+        left, right = side(), side("port-host")
+        for d in (left, right):
+            d["inputs"] = ["millis", "now", "rng", "audio"]
+            for f in d["frames"]:
+                f["rng"], f["audio"] = [], []
+        self.assertEqual((left["frames"][0]["millis"], left["frames"][0]["now"]), (0, 0))
+        for pairing in ("time", "frame"):
+            r = compare(left, right, pairing=pairing)
+            self.assertEqual((r["verdict"], r["exit"], r["equal_frames_inputs_unrecorded"]["frames"]), ("EXACT", 0, 0))
 
 
 
@@ -650,6 +661,11 @@ def keys(times):
     return {"frames": [dict(time_us=t) for t in times]}
 
 
+def audio_trace(values):
+    return {"schema": "vfl.trace.v1", "frames": [dict(index=i, time_us=23_000 * i + 500, values=[v])
+                                                for i, v in enumerate(values)]}
+
+
 class CaptureImportTests(unittest.TestCase):
     def test_injected_time_rng_and_no_clock_claim(self):
         doc = from_capture(capture(), bus="mapped", kind="oracle", label="o", order="GRB",
@@ -671,6 +687,33 @@ class CaptureImportTests(unittest.TestCase):
         self.assertEqual(doc["source"]["wrong_input"]["frame_offset"], 1)
         self.assertEqual((doc["source"]["frame_offset"], doc["source"]["keys_from"]), (1, "capture"))
         self.assertIn("call number - 1", doc["frame_counter"]["note"])
+
+    def test_trace_must_be_the_captures_input(self):
+        trace = audio_trace([1, 2, 3, 4])
+        other = audio_trace([101, 102, 103, 104])  # same length, other values
+        run = capture(input_sha=digest(trace))
+        doc = from_capture(run, bus="mapped", kind="oracle", label="o", trace=trace, origin_evidence=EVIDENCE)
+        self.assertEqual((doc["inputs"], [f["audio"] for f in doc["frames"]]),
+                         (["millis", "now", "rng", "audio"], [[1], [2], [3], [4]]))
+        with self.assertRaisesRegex(LabError, "not the capture's input"):
+            from_capture(run, bus="mapped", kind="oracle", label="o", trace=other, origin_evidence=EVIDENCE)
+        unbound = capture(input_sha=digest(trace))
+        del unbound["manifest"]["input_sha256"]  # a capture that does not say what it was given
+        with self.assertRaisesRegex(LabError, "not the capture's input"):
+            from_capture(unbound, bus="mapped", kind="oracle", label="o", trace=trace, origin_evidence=EVIDENCE)
+        # Two runs on different audio, both imported with the first run's trace, would compare as equal audio.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "capture.json").write_text(json.dumps(capture(input_sha=digest(other))))
+            (tmp / "trace.json").write_text(json.dumps(trace))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = main(["strict-import", "capture", str(tmp / "capture.json"), "--bus", "mapped", "--side-kind",
+                             "port-host", "--label", "h", "--origin-evidence", EVIDENCE, "--trace",
+                             str(tmp / "trace.json"), "--out", str(tmp / "side.json")])
+            self.assertEqual(code, 2)
+            self.assertIn("not the capture's input", err.getvalue())
+            self.assertFalse((tmp / "side.json").exists())
 
     def test_capture_import_needs_origin_evidence(self):
         with self.assertRaisesRegex(LabError, "evidence"):

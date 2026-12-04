@@ -404,7 +404,9 @@ def _compare(left, right, *, pairing="time", window=None, max_listed=None):
         per_frame=per_frame, differences=listed, differences_listed=len(listed),
         rule="Frames pair by equal recorded keys. differing_bytes counts every byte difference in the compared pairs. "
              "differences_listed counts those included. EXACT needs every input of every compared frame recorded on "
-             "both sides and equal, or shown unread; equal bytes without that are EQUAL-INPUTS-UNRECORDED.")
+             "both sides and equal, or shown unread. EQUAL-INPUTS-UNRECORDED: every compared byte is equal, no "
+             "earlier verdict of the order applies, and some compared frame has an input recorded by neither side "
+             "and not shown unread.")
 
 
 def _some(labels, n=20):
