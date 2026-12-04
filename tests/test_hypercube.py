@@ -1,22 +1,77 @@
 """Setup metadata and synthetic-image tests; no proprietary fixtures required."""
 import copy
 import hashlib
+import json
 import os
 import secrets
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from vfl.devices import hypercube as cube
 from vfl.ghidra import _asset_paths, compile_commands
-from vfl.model import LabError, file_digest
+from vfl.model import LabError, file_digest, load_json
 from tests.test_ghidra import tiny_elf
 
 
+def malformed_observer_output(argv, cwd, stdout, stderr, *args, **kwargs):
+    """Authored child protocol: collection succeeds, but the entry observer has no ID."""
+    Path(stdout).write_text('Synthetic protocol; no emulator execution.\n')
+    Path(stderr).write_text('')
+    for i, word in enumerate(argv):
+        if word != '-postScript':
+            continue
+        _, command_path, output_path, nonce, _ = argv[i + 1:i + 6]
+        command, output = Path(command_path), Path(output_path)
+        raw = command.read_bytes()
+        request = load_json(command.parent / 'request.json')
+        config = request['profile']['backend']['options']['ghidra']
+        kinds = {hook['kind'] for hook in config['hooks']}
+        binding = dict(schema='tycvl.execution-binding.v1', request_id=nonce,
+                       commands_sha256=hashlib.sha256(raw).hexdigest())
+        instrumentation = dict(schema='vfl.boundary-log.v1', adc_log='adc' in kinds,
+            clock_log=bool(kinds & {'millis', 'micros'}), rng_log='rng' in kinds,
+            engine=dict(name='ghidra-pcode', version='12.0.4', language='Xtensa:LE:32:default', abi=config['abi']['kind']))
+        event = dict(kind='control', sequence=0, frame=0, phase='frame',
+                     time_us=request['trace']['frames'][0]['time_us'], call_site='authored-fixture',
+                     operation='observe-entry', source='executed-instruction-observer')
+        lines = ['E binding ' + json.dumps(binding), 'E instrumentation ' + json.dumps(instrumentation),
+                 'E event ' + json.dumps(event)]
+        for line in raw.decode().splitlines():
+            parts = line.split('#', 1)[0].split()
+            if not parts:
+                continue
+            if parts[0] == 'call': lines.append('R 0 0')
+            if parts[0] == 'dump': lines.append('D ' + parts[1] + ' ' + '00' * int(parts[3], 0))
+            if parts[0] == 'echo': lines.append('E ' + ' '.join(parts[1:]))
+        output.write_text('\n'.join(lines + ['E done stubs=1 ms=1 maxsteps=1']) + '\n')
+        metadata = dict(binding, schema='tycvl.ghidra-execution.v1', uninitialized_policy='strict',
+            read_enforcement='execute-read-fault', uninitialized_reads=0,
+            fused_float_policy='finite-nearest-even-no-status-flags', fused_float_instructions=0)
+        Path(str(output) + '.execution.json').write_text(json.dumps(metadata))
+
+
 class HyperCubeSetupTests(unittest.TestCase):
+    def test_campaign_postprocessing_errors_are_failed_cases(self):
+        from vfl.devices import exoy
+        for module, case in ((cube, 'fx-5'), (exoy, 'p0-e0')):
+            out = Path(self.temp.name) / module.__name__
+            with self.subTest(device=module.__name__), \
+                 patch.object(module, '_verify_elf', return_value=(self.elf, file_digest(self.elf))), \
+                 patch.dict(cube.ROM_SOURCES, {file_digest(self.rom): 'Authored test ROM.'}), \
+                 patch('vfl.runner.run_process', side_effect=malformed_observer_output):
+                report = module.run_coverage(self.elf, self.rom if module is cube else None, out,
+                    case_ids=[case], frames=1, batch_size=1, headless=sys.executable,
+                    settings={'sound_reactive': False} if module is exoy else None)
+                self.assertEqual((report['passed'], report['failed'], report['executed']), (0, 1, 0))
+                self.assertEqual(report['cases'][0]['status'], 'failed')
+                self.assertIn('observer_id', report['cases'][0]['error'])
+                self.assertEqual(load_json(out / 'campaign.json'), report)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
