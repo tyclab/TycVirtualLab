@@ -31,6 +31,13 @@ def side(kind="oracle", frames=None, *, time_source="injected", exact=True, orig
                 frame_counter=dict(origin=origin, complete=complete, evidence=EVIDENCE), frames=frames)
 
 
+def another_run(doc):
+    doc = copy.deepcopy(doc)
+    doc["source"].update(label=doc["source"]["label"] + " repeat",
+                         capture_sha256="capture-repeat", request_id="2" * 32)
+    return doc
+
+
 def chip(frames=None, **kw):
     doc = side("chip", frames, time_source="recorder", exact=False, **kw)
     for f in doc["frames"]:
@@ -90,6 +97,12 @@ class ValidateTests(unittest.TestCase):
 
 
 class CompareTests(unittest.TestCase):
+    def test_identical_sides_are_refused(self):
+        left = unread(side())
+        for right in (left, copy.deepcopy(left)):
+            with self.assertRaisesRegex(LabError, "same side"):
+                compare(left, right)
+
     def test_exact(self):
         r = compare(unread(side()), unread(side("port-host")))
         self.assertEqual((r["verdict"], r["exit"], r["pairs"], r["differing_bytes"]), ("EXACT", 0, 8, 0))
@@ -266,7 +279,7 @@ class UnrecordedInputTests(unittest.TestCase):
 
     def test_equal_bytes_with_unrecorded_inputs_are_not_exact(self):
         # Two chip recordings with equal bytes: no side records the clock, rng or audio, and none shows them unread.
-        r = compare(chip(), chip(), pairing="frame")
+        r = compare(chip(), another_run(chip()), pairing="frame")
         self.assertEqual((r["verdict"], r["exit"]), ("EQUAL-INPUTS-UNRECORDED", 7))
         self.assertEqual((r["differing_bytes"], r["equal_frames"], r["incomplete_reasons"]), (0, 8, []))
         self.assertEqual(r["unrecorded_inputs"], ["millis", "now", "rng", "audio"])
@@ -275,7 +288,7 @@ class UnrecordedInputTests(unittest.TestCase):
                       "shown unread: their equal bytes do not show equal inputs", lines(r))
         # Static content says nothing either way and keeps its own verdict.
         frames = [dict(frame=i, rgb="010000010000") for i in range(5)]
-        r = compare(chip(frames), chip(copy.deepcopy(frames)), pairing="frame")
+        r = compare(chip(frames), another_run(chip(copy.deepcopy(frames))), pairing="frame")
         self.assertEqual((r["verdict"], r["exit"], r["equal_frames_inputs_unrecorded"]["frames"]),
                          ("UNINFORMATIVE", 4, 5))
 
@@ -536,7 +549,7 @@ class RerenderVerificationTests(unittest.TestCase):
         partly["frames"][5]["rendered_ms"] += 1  # one frame rendered at another clock: not a history-only change
         refused(self, controls(side(), side("port-host"), rerenders=[partly]), "1 compared frame(s)")
         clockless = rerendered(flip(chip(), 5, 2, 3), input="history")  # no clock shown: no frame proves its time
-        refused(self, controls(chip(), chip(), pairing="frame", rerenders=[clockless]), "no compared frame qualifies")
+        refused(self, controls(another_run(chip()), chip(), pairing="frame", rerenders=[clockless]), "no compared frame qualifies")
         good = rerendered(flip(flip(side("port-host"), 0, 2, 3), 5, 2, 3), input="history")
         c = controls(side(), side("port-host"), rerenders=[good])
         run = c["wrong_input"]["runs"][0]
@@ -616,7 +629,7 @@ class StrictCliTests(unittest.TestCase):
 
     def test_equal_bytes_with_unrecorded_inputs_exit_7_and_say_so(self):
         for extra in ((), ("--controls",)):
-            code, text, report = self.run_strict(chip(), chip(), "--pairing", "frame", *extra)
+            code, text, report = self.run_strict(chip(), another_run(chip()), "--pairing", "frame", *extra)
             self.assertEqual(code, 7)
             self.assertTrue(text.startswith("verdict EQUAL-INPUTS-UNRECORDED "), text)
             self.assertIn("8 equal frame(s) whose inputs millis, now, rng, audio are recorded by neither side", text)
@@ -946,7 +959,7 @@ class BootClaimTests(unittest.TestCase):
     def pair(self, mutate):
         right = boot_side()
         mutate(right)
-        return compare(boot_side(), right, pairing="frame")
+        return compare(another_run(boot_side()), right, pairing="frame")
 
     def test_unaltered_claim_pairs(self):
         r = self.pair(lambda d: None)  # two wire recordings: the counters pair, no side records an input
@@ -1070,7 +1083,7 @@ class S3TapTests(unittest.TestCase):
         self.assertEqual(doc["source"]["frames_before_origin"], 2)
         self.assertEqual((doc["source"]["first_effect_frame"], doc["source"]["boot_frames"]["frames"]), (1, 1))
         self.assertGreaterEqual(doc["source"]["boot_frames"]["gap_ms"], 900)
-        r = compare(doc, copy.deepcopy(doc), pairing="frame")
+        r = compare(doc, another_run(doc), pairing="frame")
         self.assertEqual((r["verdict"], r["pairing_problems"]), ("EQUAL-INPUTS-UNRECORDED", []))
         data, _ = blob(frames, gaps=gaps, lost_at=(points[2] - 400 * 8000, points[2] - 400 * 8000 + 1))
         self.assertFalse(s3(data, after_gap_ms=500, first_effect_frame=1)["source"]["origin_proven"])
@@ -1166,7 +1179,7 @@ class TelemetryTests(unittest.TestCase):
         doc = telemetry.join(self.recording(), records)
         self.assertEqual([f["frame"] for f in doc["frames"]], [0, 1, 2, 4, 5])
         self.assertEqual(doc["source"]["telemetry"]["rows_without_record"], 1)
-        r = compare(doc, copy.deepcopy(doc), pairing="frame")
+        r = compare(doc, another_run(doc), pairing="frame")
         self.assertEqual(r["verdict"], "INCOMPLETE")
         self.assertTrue(any("without a telemetry record" in x for x in r["incomplete_reasons"]))
 

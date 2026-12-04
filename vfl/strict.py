@@ -255,6 +255,7 @@ def compare(left, right, *, pairing="time", window=None, max_listed=None):
     """Compare two validated sides. See the module text for the rules and the verdict order. A re-rendered
     wrong-input side (``source.wrong_input``) is refused: its keys may be labels it was not rendered with, so it is
     used only by the controls."""
+    require(side_digest(left) != side_digest(right), "the same side was supplied twice (identical digests)")
     for side, doc in (("left", left), ("right", right)):
         require(not (isinstance(doc, dict) and isinstance(doc.get("source"), dict) and "wrong_input" in doc["source"]),
                 f"{side} is a re-rendered wrong-input side (source.wrong_input): its keys may be labels it was not "
