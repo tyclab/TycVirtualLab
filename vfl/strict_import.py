@@ -162,7 +162,8 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
             clock = mapping(f.get("renderer_clock", dict(millis=f["time_us"] // 1000, now=f["time_us"] // 1000)),
                             "renderer_clock")
             for name in ("millis", "now"):
-                integer(clock.get(name), "renderer_clock." + name, 0, 2**64 - 1)
+                integer(clock.get(name), "renderer_clock." + name, 0,
+                        0xffffffff if m["backend"] == "glorb-host-v1" else 2**64 - 1)
             row.update(key_clocks[label_index] if key_clocks else {name: clock[name] for name in ("millis", "now")})
             row.update(rendered_ms=clock["millis"], rendered_now=clock["now"])
         r = reads.get(index, {})

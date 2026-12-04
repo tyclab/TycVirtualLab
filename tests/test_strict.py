@@ -719,7 +719,7 @@ class CaptureImportTests(unittest.TestCase):
         self.assertTrue(controls(another_run(original), original, rerenders=[wrong])['ok'])
 
     def test_malformed_recorded_host_clocks_are_refused(self):
-        for clock in (None, {}, {'millis': 42}, {'millis': 0, 'now': '0'}):
+        for clock in (None, {}, {'millis': 42}, {'millis': 0, 'now': '0'}, {'millis': 0, 'now': 2**32}):
             cap = capture()
             cap['manifest']['backend'] = 'glorb-host-v1'
             for f in cap['frames']:
