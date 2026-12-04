@@ -309,7 +309,11 @@ def _collect_coverage_case(profile, trace, commands, output, output_tags, state_
     observers = {item["id"]: item["address"] for item in config["observations"]}
     for event in capture["events"]:
         if event.get("operation") == "observe-entry":
-            require(event.get("value") == observers.get(event.get("observer_id")) and event.get("source") == "executed-instruction-observer", "unexpected observer event")
+            address = observers.get(event.get("observer_id"))
+            require(event["kind"] == "control" and address is not None and event.get("value") == address
+                    and event.get("entrypoint") == hex(address)
+                    and event.get("source") == "executed-instruction-observer",
+                    "instruction observer_id or entrypoint differs from configured address")
     expected_settings = copy.deepcopy(profile["settings"])
     for frame, input_frame in zip(capture["frames"], trace["frames"]):
         expected_settings.update(input_frame.get("controls", {}))
@@ -454,7 +458,7 @@ def run_coverage(elf, rom, output_dir, *, case_ids=None, trace=None, frames=4, b
                 require(process_error is None, "batch process did not complete: " + str(process_error))
                 write_json(directory / "capture.json", capture)
                 rgb = ["".join(frame["buses"].values()) for frame in capture["frames"]]
-                result.update(status="executed", frames=len(rgb), nonblack_frames=sum(any(bytes.fromhex(raw)) for raw in rgb),
+                result.update(frames=len(rgb), nonblack_frames=sum(any(bytes.fromhex(raw)) for raw in rgb),
                               distinct_frames=len(set(rgb)), events=len(capture["events"]),
                               read_counts=capture["manifest"]["adapter_provenance"]["read_counts"],
                               capture_sha256=file_digest(directory / "capture.json"),
@@ -469,8 +473,10 @@ def run_coverage(elf, rom, output_dir, *, case_ids=None, trace=None, frames=4, b
                 if not result["requested_pack_entry_observed"]:
                     result.update(status="failed", failure_kind="entry-not-reached",
                                   error="Original execution completed, but the requested pack selector entry was not observed; use a longer or differently timed scenario")
+                else:
+                    result["status"] = "executed"
             except (LabError, OSError, ValueError, KeyError, TypeError) as error:
-                result["error"] = str(error)
+                result.update(status="failed", error=str(error))
                 raw = directory / "output.txt"
                 if raw.exists():
                     with raw.open("rb") as f:

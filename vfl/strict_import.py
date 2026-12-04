@@ -12,7 +12,7 @@ import struct
 import zlib
 from pathlib import Path
 
-from .model import LabError, digest, load_json, require, validate_capture
+from .model import LabError, digest, integer, load_json, mapping, require, validate_capture
 from .strict import MIN_GAP_MS, SCHEMA, validate
 
 # Tap v3 recorder (tap-fw/README.md, pdm-tap src/main.cpp) and WS2812 timing
@@ -81,14 +81,15 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
                  origin_evidence=None, keys_from_trace=None, frame_offset=0, wrong_input=None):
     """A completed TycVirtualLab ``vfl.capture.v1`` (original code in Ghidra/QEMU, or a host build).
 
-    The harness supplied each frame's time, so millis/now are injected inputs (``time_us // 1000``, the value the
-    profile's scheduler boundary writes). RNG and ADC read logs become ``reads``; clock reads are not claimed, because
+    Scheduled harness time supplies millis/now unless a host records its separate renderer clocks; older GLORB
+    captures without those clocks and board captures with only derived display time cannot claim exact time.
+    RNG and ADC read logs become ``reads``; clock reads are not claimed, because
     the millis() hook does not see the effect's loads of strip.now. Supplied trace values become ``audio``; the trace
     must be the capture's own input (``manifest.input_sha256`` is the trace's digest; for a capture of the board
     backend it is the identity the board request derives from that trace), otherwise the import is refused: values
     of another trace are not what this run was given.
 
-    Each row keeps ``rendered_ms``, the time the harness rendered it with. The side records ``keys_from`` and
+    Each clocked row keeps ``rendered_ms`` and ``rendered_now``, the clocks supplied to the renderer. The side records ``keys_from`` and
     ``frame_offset``, the capture's digest and its run id, so a re-render control can be told from a relabel.
 
     A re-rendered wrong-input side: ``wrong_input`` = {"input", "change", "replaces"} names what was changed;
@@ -100,6 +101,9 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
     validate_capture(capture)
     origin_evidence = _evidence(origin_evidence, "a capture import")
     m = capture["manifest"]
+    exact_clock = m["backend"] != "glorb-host-v1" or all("renderer_clock" in f for f in capture["frames"])
+    if m["backend"] == "qemu-esp32-board":
+        exact_clock = False
     spec = next((b for b in capture["buses"] if b["id"] == bus), None)
     require(spec is not None, f"capture has no bus {bus}")
     require(type(frame_offset) is int and frame_offset >= 0, "frame_offset must be >= 0")
@@ -128,6 +132,18 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
     if keys_from_trace is not None:
         require(len(keys_from_trace["frames"]) >= len(capture["frames"]) - frame_offset,
                 "the key trace is shorter than the capture")
+    key_clocks, timebase = [], 0
+    if keys_from_trace is not None and exact_clock:
+        for f in keys_from_trace["frames"]:
+            millis = f["time_us"] // 1000
+            now = millis
+            if m["backend"] == "glorb-host-v1":
+                millis &= 0xffffffff
+                control = f.get("controls", {})
+                if "effect_time_ms" in control:
+                    timebase = integer(control["effect_time_ms"], "effect_time_ms", 0, 2**31 - 1) - millis
+                now = (millis + timebase) & 0xffffffff
+            key_clocks.append(dict(millis=millis, now=now))
     frames = []
     for f in capture["frames"]:
         index = f["index"]
@@ -139,9 +155,17 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
         if stage:
             data = outstage(data, stage)
         label_index = index - frame_offset
-        t = keys_from_trace["frames"][label_index]["time_us"] if keys_from_trace is not None else f["time_us"]
-        row = dict(frame=label_index, millis=t // 1000, now=t // 1000, rendered_ms=f["time_us"] // 1000,
-                   rgb=data.hex())
+        row = dict(frame=label_index, rgb=data.hex())
+        if not exact_clock:
+            row["display_us"] = f["time_us"]
+        if exact_clock:
+            clock = mapping(f.get("renderer_clock", dict(millis=f["time_us"] // 1000, now=f["time_us"] // 1000)),
+                            "renderer_clock")
+            for name in ("millis", "now"):
+                integer(clock.get(name), "renderer_clock." + name, 0,
+                        0xffffffff if m["backend"] == "glorb-host-v1" else 2**64 - 1)
+            row.update(key_clocks[label_index] if key_clocks else {name: clock[name] for name in ("millis", "now")})
+            row.update(rendered_ms=clock["millis"], rendered_now=clock["now"])
         r = reads.get(index, {})
         row_reads = {name: len(r.get(log, [])) for name, log in (("rng", "rng"), ("audio", "adc")) if logs[log]}
         if row_reads:
@@ -153,7 +177,7 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
         if trace is not None:
             row["audio"] = list(trace["frames"][index]["values"])
         frames.append(row)
-    inputs = ["millis", "now"] + (["rng"] if logs["rng"] else []) + (["audio"] if trace is not None else [])
+    inputs = (["millis", "now"] if exact_clock else []) + (["rng"] if logs["rng"] else []) + (["audio"] if trace is not None else [])
     transforms = []
     if dst != src_order:
         transforms.append(f"order {src_order}->{dst}")
@@ -165,11 +189,14 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
                   capture_sha256=digest(capture), request_id=m.get("request_id"),
                   bus=bus, transforms=transforms, keys_from=keys_from, frame_offset=frame_offset,
                   limitations=m.get("limitations", [])[:8])
+    if "clock" in m:
+        source["clock"] = m["clock"]
     if wrong_input is not None:
         source["wrong_input"] = dict(wrong_input, frame_offset=frame_offset,
                                      keys="correct trace" if keys_from_trace is not None else "capture")
     doc = dict(schema=SCHEMA, leds=spec["pixels"], order=dst, inputs=inputs, source=source,
-               time=dict(source="injected", exact=True, units="ms = time_us // 1000 written by the scheduler boundary"),
+               time=dict(source="injected" if exact_clock else "none", exact=exact_clock,
+                         units="renderer millis/now in ms" if exact_clock else "renderer clocks not recorded"),
                frame_counter=dict(origin=origin, complete=True,
                                   note="frame index = renderer call number from the harness start" +
                                        (f"; here frame = renderer call number - {frame_offset} (relabelled for a "
@@ -386,7 +413,7 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
     """An S3 tap PSRAM capture, numbered on the capture's per-channel frame counter from the origin.
 
     The reset is the start of the capture, proven by ``quiet_before_ms`` of capture before the first frame with no
-    DMA buffer lost in that quiet time; or, with ``after_gap_ms``, a reset inside the capture at the first longer
+    DMA buffer lost in that quiet time and the first frame matching the header's WSF counter plus one; or, with ``after_gap_ms``, a reset inside the capture at the first longer
     interval, with no buffer lost inside it. A gap alone never proves a reset inside a capture (stalls of up to
     828 ms were recorded), so that path also needs the boot frames shown, as a tap-stream boot claim does:
     ``first_effect_frame`` N >= 1 frames after the reset verified and black, then at least ``boot_gap_ms`` before
@@ -407,22 +434,27 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
     times = [r["a"] / S3TAP_SAMPLES_PER_US for r in frames]
     intervals = [(b - a) / 1000 for a, b in zip(times, times[1:])]
 
-    def lost_between(a0, a1):
-        inside = [r["c"] for r in syncs if a0 <= r["a"] <= a1 + S3TAP_BUFFER_SAMPLES]
-        before = [r["c"] for r in syncs if r["a"] < a0]
-        values = ([before[-1]] if before else []) + inside
-        return (max(values) - min(values)) if values else None
+    def lost_between(a0, a1, initial=None):
+        before = [r["c"] for r in syncs if r["a"] <= a0] if initial is None else [initial]
+        after = [r for r in syncs if a1 <= r["a"] <= a1 + S3TAP_BUFFER_SAMPLES]
+        if not before or not after:
+            return None
+        values = [before[-1]] + [r["c"] for r in syncs if a0 <= r["a"] <= after[0]["a"]]
+        return max(values) - min(values)
 
     if after_gap_ms is None:
         start_samples = _hdr_value(hdr, f"tot{channel}")
         start_lost = _hdr_value(hdr, f"gaps{channel}")
+        start_count = _hdr_value(hdr, f"wsf{channel}")
+        n0 = start_count + 1 if start_count is not None else frames[0]["n"]
         require(start_samples is not None and start_lost is not None,
                 "capture header lacks the sample count or the lost-buffer count at its start")
         quiet_ms = (frames[0]["a"] - start_samples) / (S3TAP_SAMPLES_PER_US * 1000)
-        quiet_lost = max([r["c"] for r in syncs if r["a"] <= frames[0]["a"]] + [start_lost]) - start_lost
-        origin_ok = quiet_ms >= quiet_before_ms and quiet_lost == 0
+        quiet_lost = lost_between(start_samples, frames[0]["a"], initial=start_lost)
+        origin_ok = quiet_ms >= quiet_before_ms and quiet_lost == 0 and start_count is not None and frames[0]["n"] == n0
         first = 0
-        rule = f"first frame, after {quiet_ms:.1f} ms of capture without frames; buffers lost in that time: {quiet_lost}"
+        rule = (f"first frame, after {quiet_ms:.1f} ms of capture without frames; buffers lost in that time: {quiet_lost}; "
+                f"header WSF count: {start_count}; first recorded counter: {frames[0]['n']}")
     else:
         after_gap_ms = _floor(after_gap_ms, "the reset gap (--after-gap-ms)")
         require(first_effect_frame >= 1,
@@ -431,8 +463,9 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
         gap = next((i for i, v in enumerate(intervals) if v > after_gap_ms), None)
         require(gap is not None, f"no interval above {after_gap_ms} ms in the capture")
         gap_lost = lost_between(frames[gap]["a"], frames[gap + 1]["a"])
-        origin_ok = gap_lost == 0
+        origin_ok = gap_lost == 0 and frames[gap + 1]["n"] == frames[gap]["n"] + 1
         first = gap + 1
+        n0 = frames[first]["n"]
         rule = (f"first frame after the first interval above {after_gap_ms} ms ({intervals[gap]:.1f} ms after frame "
                 f"{gap}); buffers lost inside that interval: {gap_lost}")
     n, boot = first_effect_frame, None
@@ -447,11 +480,12 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
         require(boot_gap >= boot_gap_ms, f"frame {first + n} follows the last boot frame after {boot_gap:.1f} ms, "
                                          f"under the {boot_gap_ms} ms boot gap")
         boot = dict(frames=n, black=True, gap_ms=round(boot_gap, 3), boot_gap_ms=boot_gap_ms)
-    n0 = frames[first]["n"]
     span = frames[first:]
     contiguous = all(b["n"] == a["n"] + 1 for a, b in zip(span, span[1:]))
     rejected = sum(1 for r in span if r not in good)
-    buffers_lost = lost_between(span[0]["a"], span[-1]["a"])
+    # FRAME.b is the final bit's first high sample; cover that bit too, at 8 MHz / 800 kbit/s.
+    buffers_lost = (lost_between(span[0]["a"], span[-1]["b"] + 10)
+                    if all(r["b"] >= r["a"] for r in span) else None)
     complete = bool(origin_ok and contiguous and rejected == 0 and buffers_lost == 0)
     rows = [dict(frame=r["n"] - n0 - n, wire_frame=r["n"] - n0, rgb=r["pl"].hex(),
                  recorder_us=int(r["a"] / S3TAP_SAMPLES_PER_US)) for r in good if r["n"] >= n0]
@@ -467,7 +501,7 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
                time=dict(source="recorder", exact=False, units="recorder sample clock; not the renderer's clock"),
                frame_counter=dict(origin=origin, complete=complete, evidence=origin_evidence,
                                   note="capture frame counter from the origin; complete = origin proven, counter "
-                                       "contiguous, no rejected frame, no buffer lost in the span"),
+                                       "contiguous, no rejected frame, SYNC coverage proves no buffer lost in the span"),
                frames=rows)
     return validate(doc)
 
@@ -484,15 +518,22 @@ def from_run_whole(run, *, channel, label, leds, origin="first transmission of t
     run = Path(run)
     records = [json.loads(x) for x in (run / "wire-frames.jsonl").read_text().splitlines() if x.strip()]
     data = (run / f"wire-ch{channel}.bin").read_bytes()
-    rows, missing, k = [], 0, 0
+    rows, missing, k, covered = [], 0, 0, 0
     for r in records:
         if r.get("ch") != channel:
             continue
+        if "offset" in r:
+            offset, size = r["offset"], r.get("bytes")
+            require(type(offset) is int and type(size) is int and size >= 0
+                    and offset == covered and offset + size <= len(data),
+                    "wire binary coverage has a gap, overlap or out-of-range record")
+            covered += size
         if "offset" in r and r.get("bytes") == 3 * leds:
             rows.append(dict(frame=k, rgb=data[r["offset"]:r["offset"] + r["bytes"]].hex(), guest_ns=r.get("start_ns")))
         else:
             missing += 1
         k += 1
+    require(covered == len(data), "wire binary coverage leaves bytes without a metadata record")
     doc = dict(schema=SCHEMA, leds=leds, order="GRB", inputs=[],
                source=dict(kind="emulator", label=label, transforms=[], undecoded=missing),
                time=dict(source="none", exact=False, units="guest time not recorded as renderer input"),

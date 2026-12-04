@@ -503,8 +503,15 @@ def _collect_coverage_case(profile, trace, commands, output, output_tags, state_
             and engine.get("version") and engine.get("language", "").startswith("Xtensa:"), "coverage engine identity differs")
     require(len(capture["events"]) == capture["manifest"]["completion"]["stubs"], "coverage instrumentation is incomplete")
     read_counts = {kind: 0 for kind in ("adc", "clock", "rng")}
+    observers = {item["id"]: item["address"] for item in config.get("observations", [])}
     for event in capture["events"]:
         kind = event["kind"]
+        if event.get("operation") == "observe-entry":
+            address = observers.get(event.get("observer_id"))
+            require(kind == "control" and address is not None and event.get("value") == address
+                    and event.get("entrypoint") == hex(address)
+                    and event.get("source") == "executed-instruction-observer",
+                    "instruction observer_id or entrypoint differs from configured address")
         if kind in read_counts: read_counts[kind] += 1
         if kind == "adc":
             require(event["frame"] >= 0, "ADC read before frame input")
@@ -663,7 +670,7 @@ def run_coverage(elf, rom, output_dir, *, case_ids=None, trace=None, frames=20, 
                 require(process_error is None, "batch process did not complete: " + str(process_error))
                 write_json(directory / "capture.json", capture)
                 rgb = ["".join(frame["buses"].values()) for frame in capture["frames"]]
-                result.update(status="executed", frames=len(rgb), nonblack_frames=sum(any(bytes.fromhex(raw)) for raw in rgb),
+                result.update(frames=len(rgb), nonblack_frames=sum(any(bytes.fromhex(raw)) for raw in rgb),
                               distinct_frames=len(set(rgb)), events=len(capture["events"]),
                               read_counts=capture["manifest"]["adapter_provenance"]["read_counts"],
                               capture_sha256=file_digest(directory / "capture.json"),
@@ -684,8 +691,10 @@ def run_coverage(elf, rom, output_dir, *, case_ids=None, trace=None, frames=20, 
                 if (case["effect"]["kind"] == "playlist" and not playlist_children) or result["requested_entry_observed"] is False:
                     result.update(status="failed", failure_kind="entry-not-reached",
                                   error="Original execution completed, but the requested effect entry was not observed; use a longer or differently timed scenario")
+                else:
+                    result["status"] = "executed"
             except (LabError, OSError, ValueError, KeyError, TypeError) as error:
-                result["error"] = str(error)
+                result.update(status="failed", error=str(error))
             summary["cases"].append(result)
             write_json(out / "campaign.json", summary)
             if progress is not None: progress(copy.deepcopy(result))

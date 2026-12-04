@@ -1,22 +1,110 @@
 """Setup metadata and synthetic-image tests; no proprietary fixtures required."""
 import copy
 import hashlib
+import json
 import os
 import secrets
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from vfl.devices import hypercube as cube
 from vfl.ghidra import _asset_paths, compile_commands
-from vfl.model import LabError, file_digest
+from vfl.model import LabError, file_digest, load_json
 from tests.test_ghidra import tiny_elf
 
 
+def campaign_output(argv, cwd, stdout, stderr, *args, observer=None, **kwargs):
+    """Authored child protocol with caller-supplied observer fields."""
+    Path(stdout).write_text('Synthetic protocol; no emulator execution.\n')
+    Path(stderr).write_text('')
+    for i, word in enumerate(argv):
+        if word != '-postScript':
+            continue
+        _, command_path, output_path, nonce, _ = argv[i + 1:i + 6]
+        command, output = Path(command_path), Path(output_path)
+        raw = command.read_bytes()
+        request = load_json(command.parent / 'request.json')
+        config = request['profile']['backend']['options']['ghidra']
+        kinds = {hook['kind'] for hook in config['hooks']}
+        binding = dict(schema='tycvl.execution-binding.v1', request_id=nonce,
+                       commands_sha256=hashlib.sha256(raw).hexdigest())
+        instrumentation = dict(schema='vfl.boundary-log.v1', adc_log='adc' in kinds,
+            clock_log=bool(kinds & {'millis', 'micros'}), rng_log='rng' in kinds,
+            engine=dict(name='ghidra-pcode', version='12.0.4', language='Xtensa:LE:32:default', abi=config['abi']['kind']))
+        event = dict(kind='control', sequence=0, frame=0, phase='frame',
+                     time_us=request['trace']['frames'][0]['time_us'], call_site='authored-fixture',
+                     operation='observe-entry', source='executed-instruction-observer')
+        if observer is not None:
+            event.update(observer(config))
+        lines = ['E binding ' + json.dumps(binding), 'E instrumentation ' + json.dumps(instrumentation),
+                 'E event ' + json.dumps(event)]
+        for line in raw.decode().splitlines():
+            parts = line.split('#', 1)[0].split()
+            if not parts:
+                continue
+            if parts[0] == 'call': lines.append('R 0 0')
+            if parts[0] == 'dump': lines.append('D ' + parts[1] + ' ' + '00' * int(parts[3], 0))
+            if parts[0] == 'echo': lines.append('E ' + ' '.join(parts[1:]))
+        output.write_text('\n'.join(lines + ['E done stubs=1 ms=1 maxsteps=1']) + '\n')
+        metadata = dict(binding, schema='tycvl.ghidra-execution.v1', uninitialized_policy='strict',
+            read_enforcement='execute-read-fault', uninitialized_reads=0,
+            fused_float_policy='finite-nearest-even-no-status-flags', fused_float_instructions=0)
+        Path(str(output) + '.execution.json').write_text(json.dumps(metadata))
+
+
 class HyperCubeSetupTests(unittest.TestCase):
+    def test_campaign_requires_the_configured_observer_entrypoint(self):
+        from functools import partial
+        from vfl.devices import exoy
+        for module, case, observer_id in ((cube, 'fx-5', 'fx-5'), (exoy, 'p0-e0', 'pack-0')):
+            for entrypoint in (False, True):
+                def observer(config):
+                    address = next(o['address'] for o in config['observations'] if o['id'] == observer_id)
+                    return dict(observer_id=observer_id, value=address, **({'entrypoint': hex(address)} if entrypoint else {}))
+                out = Path(self.temp.name) / (module.__name__ + str(entrypoint))
+                with self.subTest(device=module.__name__, entrypoint=entrypoint), \
+                     patch.object(module, '_verify_elf', return_value=(self.elf, file_digest(self.elf))), \
+                     patch.dict(cube.ROM_SOURCES, {file_digest(self.rom): 'Authored test ROM.'}), \
+                     patch('vfl.runner.run_process', side_effect=partial(campaign_output, observer=observer)):
+                    report = module.run_coverage(self.elf, self.rom if module is cube else None, out,
+                        case_ids=[case], frames=1, batch_size=1, headless=sys.executable,
+                        settings={'sound_reactive': False} if module is exoy else None)
+                    self.assertEqual((report['passed'], report['failed']), (1, 0) if entrypoint else (0, 1))
+                    if not entrypoint:
+                        self.assertIn('observer', report['cases'][0]['error'])
+
+    def test_campaign_postprocessing_errors_are_failed_cases(self):
+        from functools import partial
+        from vfl.devices import exoy
+        for module, case, observer_id in ((cube, 'fx-5', 'fx-5'), (exoy, 'p0-e0', 'pack-0')):
+            out = Path(self.temp.name) / module.__name__
+            collect = module._collect_coverage_case
+            def after_collection(*args, **kwargs):
+                capture = collect(*args, **kwargs)
+                next(e for e in capture['events'] if e.get('operation') == 'observe-entry').pop('observer_id')
+                return capture
+            def observer(config):
+                address = next(o['address'] for o in config['observations'] if o['id'] == observer_id)
+                return dict(observer_id=observer_id, value=address, entrypoint=hex(address))
+            with self.subTest(device=module.__name__), \
+                 patch.object(module, '_verify_elf', return_value=(self.elf, file_digest(self.elf))), \
+                 patch.dict(cube.ROM_SOURCES, {file_digest(self.rom): 'Authored test ROM.'}), \
+                 patch.object(module, '_collect_coverage_case', side_effect=after_collection), \
+                 patch('vfl.runner.run_process', side_effect=partial(campaign_output, observer=observer)):
+                report = module.run_coverage(self.elf, self.rom if module is cube else None, out,
+                    case_ids=[case], frames=1, batch_size=1, headless=sys.executable,
+                    settings={'sound_reactive': False} if module is exoy else None)
+                self.assertIn('observer_id', report['cases'][0]['error'])
+                self.assertEqual(report['cases'][0]['frames'], 1)
+                self.assertEqual((report['passed'], report['failed'], report['executed']), (0, 1, 0))
+                self.assertEqual(report['cases'][0]['status'], 'failed')
+                self.assertEqual(load_json(out / 'campaign.json'), report)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

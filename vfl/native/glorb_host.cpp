@@ -133,12 +133,14 @@ int main(int argc,char **argv) {
         row >> std::ws;
         if (!row.eof()) timebase = uint32_t(number(row, INT32_MAX)) - tyc_uptime_ms;
         strip.now = tyc_uptime_ms + timebase;
+        const auto renderer_millis = tyc_uptime_ms, renderer_now = strip.now;
         strip.effects.at(effect)();++SEGMENT.call;
         std::vector<uint32_t> physical(tyc_physical,0);
         for(size_t i=0;i<tyc_map.size();++i)if(tyc_map[i]>=0)physical[tyc_map[i]]=tyc_pixels[i];
         uint32_t volume_bits;std::memcpy(&volume_bits,&tyc_volume,4);
         output<<"F "<<frames<<' '<<timestamp<<' '<<volume_bits<<' '<<tyc_audio_reads<<' '
-              <<pixel_hex(tyc_pixels)<<' '<<pixel_hex(physical)<<' '<<state_hex()<<'\n';
+              <<pixel_hex(tyc_pixels)<<' '<<pixel_hex(physical)<<' '<<state_hex()<<' '
+              <<renderer_millis<<' '<<renderer_now<<'\n';
         ++frames;previous=timestamp;
       } else throw std::runtime_error("unknown command");
       ensure(!(row>>extra),"extra command arguments");

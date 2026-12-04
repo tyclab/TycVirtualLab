@@ -171,7 +171,7 @@ class BoardProcessTests(unittest.TestCase):
         with patch.dict(os.environ,{'TYCVL_TEST_CAPTURE':'1'}):
             for name in ('one','two'):
                 args=SimpleNamespace(out=str(self.root/name),timeout_s=10)
-                with patch('vfl.board.prepare',return_value=dict(request)):
+                with patch('vfl.board.prepare',return_value=dict(request,request_id=('1' if name=='one' else '2')*32)):
                     path=run_board(args)
                 captures.append(load_completed_capture(path))
         result=compare(*captures,include_events=True,repeat=True)

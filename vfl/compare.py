@@ -67,6 +67,9 @@ def compare(left, right, *, include_state=True, include_events=False, repeat=Fal
     validate_capture(left)
     validate_capture(right)
     lm, rm = left["manifest"], right["manifest"]
+    if repeat:
+        require(lm.get("request_id") and rm.get("request_id") and lm["request_id"] != rm["request_id"],
+                "repeat comparison needs two capture files with distinct run request_id values")
     for key in ("profile_id", "input_sha256", "experiment_sha256"):
         require(key in lm and key in rm and lm[key] == rm[key], f"incomparable captures: {key} missing or differs")
     require(left["buses"] == right["buses"], "incomparable bus layouts")
@@ -152,8 +155,7 @@ def compare(left, right, *, include_state=True, include_events=False, repeat=Fal
     if repeat:
         # A declared repeat of one implementation: equal means it repeats, nothing about a second implementation.
         require(information["same_implementation"], "repeat comparison requested but the implementations differ")
-        # Two runs of a deterministic implementation give the same capture: that is the expected result here.
-        reasons = [reason for reason in reasons if reason not in ("same-capture", "same-implementation")]
+        reasons = [reason for reason in reasons if reason != "same-implementation"]
     base = dict(base, information=information, relation="repeat" if repeat else "two-implementations")
     if reasons:
         return dict(base, verdict="inconclusive", first_difference=None, inconclusive_reasons=reasons,

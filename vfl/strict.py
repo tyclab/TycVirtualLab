@@ -116,7 +116,7 @@ def validate(doc):
             integer(f["frame"], f"frame {i} counter", -(2**31), 2**63 - 1)
             require(previous is None or f["frame"] > previous, "frame counters must strictly increase")
             previous = f["frame"]
-        for key in ("millis", "now", "rendered_ms"):
+        for key in ("millis", "now", "rendered_ms", "rendered_now"):
             if key in f:
                 integer(f[key], f"frame {i} {key}", 0, 2**64 - 1)
         for key in ("rng", "audio"):
@@ -255,6 +255,7 @@ def compare(left, right, *, pairing="time", window=None, max_listed=None):
     """Compare two validated sides. See the module text for the rules and the verdict order. A re-rendered
     wrong-input side (``source.wrong_input``) is refused: its keys may be labels it was not rendered with, so it is
     used only by the controls."""
+    require(side_digest(left) != side_digest(right), "the same side was supplied twice (identical digests)")
     for side, doc in (("left", left), ("right", right)):
         require(not (isinstance(doc, dict) and isinstance(doc.get("source"), dict) and "wrong_input" in doc["source"]),
                 f"{side} is a re-rendered wrong-input side (source.wrong_input): its keys may be labels it was not "
@@ -461,15 +462,15 @@ def _clock(frame):
 
 
 def _rendered_clock(frame):
-    """The clock the renderer ran with: ``rendered_ms`` (a capture's own frame time), else the recorded keys."""
+    """The clocks supplied to the renderer, falling back to the recorded keys."""
     if "rendered_ms" in frame:
-        return frame["rendered_ms"], frame["rendered_ms"]
+        return frame["rendered_ms"], frame.get("rendered_now", frame["rendered_ms"])
     return _clock(frame)
 
 
 def _rerender_problems(original, wrong):
     """Why ``wrong`` is not shown to be a separate render, by the renderer and output path of the side it replaces,
-    on another input: a relabel or an edited copy of a side is not a control."""
+    on another input, according to the side's declarations."""
     o, s = original["source"], wrong["source"]
     if s.get("wrong_input") is None:
         return ["it declares no source.wrong_input"]
@@ -479,8 +480,8 @@ def _rerender_problems(original, wrong):
         if o.get(f) is None or s.get(f) is None or o.get(f) == s.get(f):
             problems.append(f"source.{f} is not recorded on both sides or is equal ({s.get(f)!r}): no evidence of a "
                             f"separate render on another input")
-    if o.get("request_id") is not None and o.get("request_id") == s.get("request_id"):
-        problems.append(f"source.request_id {s['request_id']} is the replaced side's: the same run")
+    if o.get("request_id") is not None and (not s.get("request_id") or o["request_id"] == s["request_id"]):
+        problems.append("source.request_id is missing or is the replaced side's: no separate run recorded")
     return problems
 
 

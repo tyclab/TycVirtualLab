@@ -10,6 +10,21 @@ from vfl.model import LabError,canonical,digest,write_json
 from vfl.runner import load_completed_capture
 
 class BoardCaptureTests(unittest.TestCase):
+    def test_strict_import_does_not_promote_display_time_to_renderer_clock(self):
+        from vfl.strict_import import from_capture
+        from vfl.strict import compare
+        request, observed = self.fixture()
+        cap = normalize(request, observed)
+        side = from_capture(cap, bus='driver', kind='emulator', label='board',
+                            origin_evidence='authored board observation fixture')
+        self.assertFalse(side['time']['exact'])
+        self.assertEqual(side['source']['clock'], cap['manifest']['clock'])
+        self.assertNotIn('millis', side['inputs'])
+        self.assertNotIn('now', side['frames'][0])
+        other = copy.deepcopy(side)
+        other['source']['label'] = 'board repeat'
+        self.assertEqual((compare(side, other)['verdict'], compare(side, other)['exit']), ('INCOMPLETE', 2))
+
     def fixture(self):
         request={'schema':'tycvl.board.request.v1','request_id':'1'*32,'tool_version':'0.2.0',
                  'device':'exoy-one-v2-1','workdir':'unused-original-location','assets':[],

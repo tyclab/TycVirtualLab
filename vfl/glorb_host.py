@@ -74,13 +74,16 @@ def parse_output(text, profile, trace, nonce, command_hash):
     driver = profile["backend"]["options"]["glorb"].get("driver")
     for raw, source in zip(rows[1:-1], trace["frames"]):
         words = raw.split()
-        require(len(words) == 8 and words[0] == "F", "malformed GLORB frame")
+        require(len(words) in (8, 10) and words[0] == "F", "malformed GLORB frame")
         require(words[1:3] == [str(source["index"]), str(source["time_us"])], "GLORB frame schedule differs")
         bits = struct.unpack("<I", struct.pack("<f", source["values"][0]))[0]
         require(words[3] == str(bits), "GLORB delivered audio input differs")
         require(words[4].isdigit() and 0 <= int(words[4]) <= 1, "invalid GLORB audio read count")
         frames.append({"index": source["index"], "time_us": source["time_us"],
                        "buses": {"logical": words[5], "mapped": words[6]}, "state": {"segment": words[7]}})
+        if len(words) == 10:
+            require(all(w.isdigit() and int(w) <= 0xffffffff for w in words[8:]), "invalid GLORB renderer clock")
+            frames[-1]["renderer_clock"] = dict(millis=int(words[8]), now=int(words[9]))
         if driver is not None:
             pixels, state = glorb_driver(bytes.fromhex(words[6]), driver)
             frames[-1]["buses"]["driver"] = pixels.hex()

@@ -77,6 +77,19 @@ class CliTests(unittest.TestCase):
             result = self.cli("run", profile["id"], trace, "--out", self.directory / profile["id"])
             self.assertEqual(json.loads(result.stdout)["execution_kind"], "synthetic")
 
+    def test_repeat_refuses_a_run_directory_and_its_own_capture(self):
+        trace = self.directory / "input.json"
+        self.cli("generate", "--frames", 4, "--out", trace)
+        run = self.directory / "one"
+        self.cli("run", "hypercube-demo", trace, "--out", run)
+        for extra in ((), ("--unverified",)):
+            left = run if not extra else run / "capture.json"
+            copied = self.directory / "copy.json"
+            copied.write_bytes((run / "capture.json").read_bytes())
+            result = self.cli("compare", left, copied if extra else run / "capture.json",
+                              "--repeat", "--events", *extra, expected=2)
+            self.assertIn("distinct run", result.stderr)
+
     def test_coverage_case_failure_has_nonzero_cli_exit(self):
         from vfl.cli import main
         arguments=['device','coverage','hypercube','--elf','unused','--rom','unused','--out','unused']

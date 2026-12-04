@@ -53,9 +53,8 @@ Either side can be an oracle running original code, a port host build, a chip re
     (`strict-import capture --wrong-input ... --keys-from-trace`, `--frame-offset`). A control is refused (counts
     for nothing) unless it shows it is a separate render by the same renderer and output path: `backend`,
     `execution_kind`, `profile_sha256`, `bus` and `transforms` equal to the replaced side's; `input_sha256` and
-    `capture_sha256` recorded on both and different, and a different `request_id` where both record one. A relabel
-    of the same capture or an edited copy of a side fails these checks. The declared kind must match what the sides
-    show changed: a frame offset only for a wrong history; a rendered clock (`rendered_ms`) other than the replaced
+    `capture_sha256` recorded on both and different, and a different `request_id` when the replaced side records one. These checks read declarations: a relabel retaining its capture digest fails, but an edited copy with changed declared digests and run identity can pass. The declared kind must match what the sides
+    show changed: a frame offset only for a wrong history; a rendered clock (`rendered_ms`, `rendered_now`) other than the replaced
     side's, in any compared frame, only for a wrong clock (so a history render drawn at a neighbour's time, a
     relabel in effect, is refused); a wrong rng or audio only when that input is recorded on both sides. Only frames
     that carry the declared change count: for a wrong clock, frames rendered with another clock; for rng or audio,
@@ -73,8 +72,7 @@ Either side can be an oracle running original code, a port host build, a chip re
 `tycvl strict-import`:
 
 - Every importer needs `--origin-evidence`; no importer supplies a default text for it.
-- `capture`: a completed `vfl.capture.v1`. The harness wrote each frame's time, so `millis`/`now` are injected
-  inputs; each row also keeps `rendered_ms`, and the side records `keys_from`, `frame_offset`, `profile_sha256`,
+- `capture`: a completed `vfl.capture.v1`. Scheduled harness times supply `millis`/`now`; GLORB host captures use their recorded renderer clocks and cannot claim exact time without them; board display times remain `display_us` with their clock source retained and no exact renderer clock; each clocked row also keeps `rendered_ms` and `rendered_now`, and the side records `keys_from`, `frame_offset`, `profile_sha256`,
   `input_sha256`, `capture_sha256` and `request_id`. `--keys-from-trace` and `--frame-offset` are refused without
   `--wrong-input`. RNG and ADC read logs become `reads`; clock reads are not claimed (the millis() hook does not
   see loads of `strip.now`). `--trace` adds the supplied values as `audio` and is refused
@@ -102,9 +100,9 @@ Either side can be an oracle running original code, a port host build, a chip re
 - `tap-stream --telemetry UART_LOG`: the same recording joined with the device's `LFT1` frame records (below);
   the side then carries the device's own `millis`/`strip.now` and can pair by time.
 - `s3tap-blob`: an S3 tap PSRAM capture, numbered on its per-channel frame counter from the reset: the start of
-  the capture after quiet (`--quiet-before-ms`, recorded) with no DMA buffer lost in that time, or, with
+  the capture after quiet (`--quiet-before-ms`, recorded), with the first counter equal to the header's `wsf<N>` plus one and no DMA buffer lost in that time, or, with
   `--after-gap-ms` (at least 500), a reset inside the capture at the first longer interval with no buffer lost in
-  it. A gap alone is no proof of a reset (the Exoy chip stalls 373 ms, the factory GLORB 828 ms), so that path
+  it and consecutive frame counters across it. A gap alone is no proof of a reset (the Exoy chip stalls 373 ms, the factory GLORB 828 ms), so that path
   also needs the boot frames shown, as for a tap-stream: `--first-effect-frame N` frames after the gap verified and
   black, then at least `--boot-gap-ms` before frame N. Rows keep `wire_frame`, and the comparator checks the claim
   again. The Exoy v2.1 boot 2 capture cannot be imported this way: its reset gap is 325.9 ms and the frames after
@@ -119,8 +117,7 @@ loop task's `hw_random` draws and AudioReactive's `volumeSmth`/`volumeRaw`/GEQ. 
 engine records (kind 2: engine `frame_ms`, MSGEQ7 bands, generator state, frame CRC; kind 3: step time, mic
 peak, `esp_random` draws). `vfl/telemetry.py` holds the layout; malformed records are counted, not raised. The
 join pairs record `show_index` k with the row whose `wire_frame` is k and refuses the mapping when the device's
-show intervals and the recorder's frame-start intervals (`start_us`) disagree by more than 300 µs, or when no
-interval can be checked. The 300 µs is not measured: it assumes the device-to-wire latency (bus start after
+show intervals and the recorder's frame-start intervals (`start_us`) disagree by more than 300 µs, or when any joined row participates in no checked interval. The 300 µs is not measured: it assumes the device-to-wire latency (bus start after
 `show_us`) varies less than that; it has not been measured on an image that writes `LFT1` records. Each joined side
 records the tolerance. Rows without a record are dropped and counted, and a nonzero count blocks EXACT. A frame
 whose `millis()` moved during the render gets no `millis` key. Records are dropped, never queued, when the device's

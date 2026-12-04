@@ -12,6 +12,26 @@ from vfl.release import audit, export_source, verify_source
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_unreadable_directory_cannot_pass_or_export(self):
+        blocked = self.root / 'docs'
+        scandir = os.scandir
+        def scan(path):
+            if Path(path) == blocked:
+                raise PermissionError(13, 'Permission denied', str(path))
+            return scandir(path)
+        with patch('os.scandir', side_effect=scan):
+            report = audit(self.root)
+            self.assertFalse(report['clean'])
+            self.assertTrue(any('Permission denied' in e for e in report['errors']))
+            with self.assertRaisesRegex(LabError, 'Permission denied'):
+                export_source(self.root, self.directory / 'blocked.tar.gz')
+            self.assertFalse((self.directory / 'blocked.tar.gz').exists())
+        self.install_manifest()
+        with patch('os.scandir', side_effect=scan):
+            report = verify_source(self.root)
+            self.assertFalse(report['clean'])
+            self.assertFalse(report['manifest']['verified'])
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -89,6 +109,17 @@ class ReleaseTests(unittest.TestCase):
         path=self.put('docs/data.json',json.dumps([{'frequency_hz':100,'values':[42]}]))
         self.assertFalse(audit(self.root)['clean'])
         path.unlink()
+
+    def test_strict_and_glorb_audio_reports_are_not_source(self):
+        for schema in ('vfl.strict-frames.v1', 'vfl.strict-comparison.v1', 'vfl.strict-comparison.v2',
+                       'vfl.strict-controls.v1', 'vfl.strict-controls.v2', 'vfl.glorb-audio.v1'):
+            path = self.put('docs/data.json', json.dumps({'schema': schema}))
+            with self.subTest(schema=schema):
+                self.assertFalse(audit(self.root)['clean'])
+                with self.assertRaisesRegex(LabError, 'experiment data is not source'):
+                    export_source(self.root, self.directory / 'blocked.tar.gz')
+                self.assertFalse((self.directory / 'blocked.tar.gz').exists())
+            path.unlink()
 
     def test_manifest_detects_changed_missing_and_unlisted_sources(self):
         self.install_manifest()
