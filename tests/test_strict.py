@@ -1024,12 +1024,12 @@ def blob(frames, *, lost_at=None, bad_crc=(), quiet_ms=1000.0, gap_after=None, g
     out = bytearray(rec(0, 0, header))
     a = start + int(quiet_ms * 8000)
     lost = 7
-    sync_points = list(range(start, a + 24000 * 8 * (len(frames) + 40), 32000))
     frame_points = []
     for i, data in enumerate(frames):
         frame_points.append(a)
         gaps = gaps if gaps is not None else ({gap_after: 900} if gap_after is not None else {})
         a += 24000 * 8 + gaps.get(i, 0) * 8000  # gaps: extra milliseconds after frame i
+    sync_points = list(range(start, a + 32000, 32000))
     events = [("s", p) for p in sync_points] + [("f", p, i) for i, p in enumerate(frame_points)]
     events.sort(key=lambda e: e[1])
     for e in events:
@@ -1061,6 +1061,21 @@ def drop_blob_records(data, drop):
 
 
 class S3TapTests(unittest.TestCase):
+    def test_loss_counts_need_sync_coverage_of_the_span(self):
+        data, _ = blob(self.frames())
+        # A single SYNC at capture start cannot establish loss over later frames.
+        seen = []
+        def drop(kind, n):
+            if kind != 2:
+                return False
+            seen.append(n)
+            return len(seen) > 1
+        doc = s3(drop_blob_records(data, drop))
+        self.assertIsNone(doc['source']['buffers_lost_in_span'])
+        self.assertFalse(doc['source']['origin_proven'])
+        self.assertFalse(doc['frame_counter']['complete'])
+        self.assertEqual(compare(doc, another_run(doc), pairing='frame')['verdict'], 'INCOMPLETE')
+
     def test_deleted_head_or_unrecorded_start_counter_is_incomplete(self):
         data, _ = blob(self.frames())
         deleted = drop_blob_records(data, lambda kind, n: kind == 1 and n == 100)

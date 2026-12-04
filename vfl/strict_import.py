@@ -420,11 +420,13 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
     times = [r["a"] / S3TAP_SAMPLES_PER_US for r in frames]
     intervals = [(b - a) / 1000 for a, b in zip(times, times[1:])]
 
-    def lost_between(a0, a1):
-        inside = [r["c"] for r in syncs if a0 <= r["a"] <= a1 + S3TAP_BUFFER_SAMPLES]
-        before = [r["c"] for r in syncs if r["a"] < a0]
-        values = ([before[-1]] if before else []) + inside
-        return (max(values) - min(values)) if values else None
+    def lost_between(a0, a1, initial=None):
+        before = [r["c"] for r in syncs if r["a"] <= a0] if initial is None else [initial]
+        after = [r for r in syncs if a1 <= r["a"] <= a1 + S3TAP_BUFFER_SAMPLES]
+        if not before or not after:
+            return None
+        values = [before[-1]] + [r["c"] for r in syncs if a0 <= r["a"] <= after[0]["a"]]
+        return max(values) - min(values)
 
     if after_gap_ms is None:
         start_samples = _hdr_value(hdr, f"tot{channel}")
@@ -434,7 +436,7 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
         require(start_samples is not None and start_lost is not None,
                 "capture header lacks the sample count or the lost-buffer count at its start")
         quiet_ms = (frames[0]["a"] - start_samples) / (S3TAP_SAMPLES_PER_US * 1000)
-        quiet_lost = max([r["c"] for r in syncs if r["a"] <= frames[0]["a"]] + [start_lost]) - start_lost
+        quiet_lost = lost_between(start_samples, frames[0]["a"], initial=start_lost)
         origin_ok = quiet_ms >= quiet_before_ms and quiet_lost == 0 and start_count is not None and frames[0]["n"] == n0
         first = 0
         rule = (f"first frame, after {quiet_ms:.1f} ms of capture without frames; buffers lost in that time: {quiet_lost}; "
@@ -483,7 +485,7 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
                time=dict(source="recorder", exact=False, units="recorder sample clock; not the renderer's clock"),
                frame_counter=dict(origin=origin, complete=complete, evidence=origin_evidence,
                                   note="capture frame counter from the origin; complete = origin proven, counter "
-                                       "contiguous, no rejected frame, no buffer lost in the span"),
+                                       "contiguous, no rejected frame, SYNC coverage proves no buffer lost in the span"),
                frames=rows)
     return validate(doc)
 
