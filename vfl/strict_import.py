@@ -469,7 +469,9 @@ def from_s3tap_blob(blob, *, leds, label, order="GRB", channel=0, quiet_before_m
     span = frames[first:]
     contiguous = all(b["n"] == a["n"] + 1 for a, b in zip(span, span[1:]))
     rejected = sum(1 for r in span if r not in good)
-    buffers_lost = lost_between(span[0]["a"], span[-1]["a"])
+    # FRAME.b is the final bit's first high sample; cover that bit too, at 8 MHz / 800 kbit/s.
+    buffers_lost = (lost_between(span[0]["a"], span[-1]["b"] + 10)
+                    if all(r["b"] >= r["a"] for r in span) else None)
     complete = bool(origin_ok and contiguous and rejected == 0 and buffers_lost == 0)
     rows = [dict(frame=r["n"] - n0 - n, wire_frame=r["n"] - n0, rgb=r["pl"].hex(),
                  recorder_us=int(r["a"] / S3TAP_SAMPLES_PER_US)) for r in good if r["n"] >= n0]

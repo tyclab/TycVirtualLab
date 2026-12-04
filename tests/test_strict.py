@@ -1036,12 +1036,12 @@ def blob(frames, *, lost_at=None, bad_crc=(), quiet_ms=1000.0, gap_after=None, g
         if e[0] == "s":
             if lost_at is not None and e[1] >= lost_at[0] and e[1] < lost_at[1]:
                 lost = 8
-            out += rec(2, 0, n=0, a=e[1], b=e[1] // 8, c=lost)
+            out += rec(2, 0, n=(e[1] - start) // 32000 + 1, a=e[1], b=e[1] // 8, c=lost)
         else:
             i = e[2]
             data = frames[i]
             crc = zlib.crc32(data) ^ (1 if i in bad_crc else 0)
-            out += rec(1, 0, data, n=100 + i, a=e[1], c=crc)
+            out += rec(1, 0, data, n=100 + i, a=e[1], b=e[1] + (len(data) * 8 - 1) * 10, c=crc)
     return bytes(out), frame_points
 
 
@@ -1061,6 +1061,22 @@ def drop_blob_records(data, drop):
 
 
 class S3TapTests(unittest.TestCase):
+    def test_loss_during_final_frame_is_not_zero(self):
+        _, points = blob(self.frames())
+        lost = points[-1] + 2 * 32000
+        data, _ = blob(self.frames(), lost_at=(lost, lost + 1))
+        doc = s3(data)
+        self.assertEqual(doc['source']['buffers_lost_in_span'], 1)
+        self.assertFalse(doc['frame_counter']['complete'])
+
+    def test_sync_must_cover_final_frame_payload(self):
+        data, points = blob(self.frames())
+        last_start_sync = (points[-1] - 10_000_000) // 32000 + 1
+        data = drop_blob_records(data, lambda kind, n: kind == 2 and n > last_start_sync)
+        doc = s3(data)
+        self.assertIsNone(doc['source']['buffers_lost_in_span'])
+        self.assertFalse(doc['frame_counter']['complete'])
+
     def test_loss_counts_need_sync_coverage_of_the_span(self):
         data, _ = blob(self.frames())
         # A single SYNC at capture start cannot establish loss over later frames.
