@@ -1194,6 +1194,22 @@ class RunWholeTests(unittest.TestCase):
 
 
 class TelemetryTests(unittest.TestCase):
+    def test_tail_and_isolated_rows_need_their_own_timing_evidence(self):
+        records, _ = self.records()
+        for r in records[2:]:
+            r['show_us'] += 1_000_000
+        with self.assertRaisesRegex(LabError, 'timing evidence'):
+            telemetry.join(self.recording(tail=4), records)
+        records, _ = self.records(skip={4})
+        records[-1]['show_us'] += 1_000_000
+        with self.assertRaisesRegex(LabError, 'timing evidence'):
+            telemetry.join(self.recording(), records)
+
+    def test_join_tolerance_must_be_finite_and_nonnegative(self):
+        for tolerance in (float('nan'), float('inf'), -1, True):
+            with self.subTest(tolerance=tolerance), self.assertRaisesRegex(LabError, 'tolerance'):
+                telemetry.join(self.recording(), self.records(stall_at=2)[0], tolerance_us=tolerance)
+
     def recording(self, **kw):
         return tap(stream([bytes([i, 1, 2] * 120) for i in range(6)], **kw))
 

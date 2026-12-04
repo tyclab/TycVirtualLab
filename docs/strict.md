@@ -117,8 +117,7 @@ loop task's `hw_random` draws and AudioReactive's `volumeSmth`/`volumeRaw`/GEQ. 
 engine records (kind 2: engine `frame_ms`, MSGEQ7 bands, generator state, frame CRC; kind 3: step time, mic
 peak, `esp_random` draws). `vfl/telemetry.py` holds the layout; malformed records are counted, not raised. The
 join pairs record `show_index` k with the row whose `wire_frame` is k and refuses the mapping when the device's
-show intervals and the recorder's frame-start intervals (`start_us`) disagree by more than 300 µs, or when no
-interval can be checked. The 300 µs is not measured: it assumes the device-to-wire latency (bus start after
+show intervals and the recorder's frame-start intervals (`start_us`) disagree by more than 300 µs, or when any joined row participates in no checked interval. The 300 µs is not measured: it assumes the device-to-wire latency (bus start after
 `show_us`) varies less than that; it has not been measured on an image that writes `LFT1` records. Each joined side
 records the tolerance. Rows without a record are dropped and counted, and a nonzero count blocks EXACT. A frame
 whose `millis()` moved during the render gets no `millis` key. Records are dropped, never queued, when the device's

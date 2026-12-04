@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import struct
 
-from .model import LabError, require
+from .model import LabError, number, require
 from .strict import validate
 from .strict_import import _crc16
 
@@ -147,6 +147,7 @@ def join(chip_side, records, *, tolerance_us=JOIN_TOLERANCE_US):
     counted. A frame whose millis() moved during the render keeps ``now`` but gets no ``millis``: it cannot pair by
     time and the comparator counts it as unkeyed.
     """
+    require(number(tolerance_us, "telemetry tolerance_us") >= 0, "telemetry tolerance_us must be nonnegative")
     validate(chip_side)
     require(chip_side["frame_counter"].get("complete"), "the chip side's frame counter is not proven complete")
     k1 = [r for r in records if r["kind"] == 1]
@@ -156,6 +157,7 @@ def join(chip_side, records, *, tolerance_us=JOIN_TOLERANCE_US):
         require(r["show_index"] not in by_show, f"show_index {r['show_index']} repeats")
         by_show[r["show_index"]] = r
     frames, ambiguous, without_record, checked, prev, bad_intervals = [], 0, 0, 0, None, []
+    supported = set()
     for f in chip_side["frames"]:
         wire = f.get("wire_frame", f["frame"])
         r = by_show.get(wire)
@@ -175,6 +177,7 @@ def join(chip_side, records, *, tolerance_us=JOIN_TOLERANCE_US):
             device = (r["show_us"] - prev[2]["show_us"]) & 0xFFFFFFFF
             recorder = f["start_us"] - prev[1]["start_us"]
             checked += 1
+            supported.update((prev[0], wire))
             if abs(device - recorder) > tolerance_us:
                 bad_intervals.append([wire, device, round(recorder, 3)])
         prev = (wire, f, r)
@@ -184,6 +187,8 @@ def join(chip_side, records, *, tolerance_us=JOIN_TOLERANCE_US):
                        f"{bad_intervals[0]}: the show index is not the wire frame number")
     require(frames, "no row has a telemetry record")
     require(checked > 0, "no frame interval could be checked (rows lack start_us): the mapping is not verified")
+    unsupported = [f.get("wire_frame", f["frame"]) for f in frames if f.get("wire_frame", f["frame"]) not in supported]
+    require(not unsupported, f"{len(unsupported)} row(s) lack checked timing evidence: {unsupported[:20]}")
     inputs = (["now"] + [name for name in ("millis", "rng", "audio") if all(name in row for row in frames)])
     for row in frames:
         for name in ("rng", "audio"):
