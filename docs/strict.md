@@ -18,8 +18,10 @@ Either side can be an oracle running original code, a port host build, a chip re
   and both counters are proven: equal clock values at different call numbers are different inputs. An input
   recorded on one side only is accepted only if a side shows the code's reads of that kind (`reads`) and every side
   that shows them shows none in that frame. A read that neither side records blocks EXACT. An input that neither
-  side records and no side shows unread is unknown: equal bytes stay EXACT, but differing bytes cannot be called
-  DIFFERENT (see the verdicts). The result lists inputs recorded by neither side in `unrecorded_inputs`.
+  side records and no side shows unread is unknown: equal bytes are then not EXACT (EQUAL-INPUTS-UNRECORDED where
+  no earlier verdict applies), and differing bytes cannot be called DIFFERENT (see the verdicts). The result lists
+  inputs recorded by neither side in `unrecorded_inputs` and counts the equal frames concerned in
+  `equal_frames_inputs_unrecorded`.
 - **Relabelled sides are controls only.** A side whose keys come from another trace (`keys_from`) or whose frames
   are relabelled by a frame offset (`frame_offset`) must declare `source.wrong_input`; the comparator refuses such a
   side as a comparison side and uses it only with `--rerender`.
@@ -30,12 +32,19 @@ Either side can be an oracle running original code, a port host build, a chip re
   channel and both values. `--out` includes the first 200 differences in JSON.
 - **Verdicts.** Order: invalid pairing → INCOMPLETE (2); INPUT-MISMATCH (3); DIFFERENT (1: a frame differs whose
   every input is recorded on both sides and equal, or shown unread with zero reads); DIFFERENT-INPUTS-UNRECORDED
-  (6: bytes differ, but every differing frame has an input that neither side records and no side shows unread,
-  listed in `differing_frames_inputs_unrecorded`; for example two chip recordings, which record no clock);
+  (6: bytes differ, no differing frame has every input known, and at least one differing frame has an input that
+  neither side records and no side shows unread, while none of its inputs is recorded on one side only without
+  being shown unread, or read and recorded by neither; those frames are listed in
+  `differing_frames_inputs_unrecorded`; for example two chip recordings, which record no clock);
   INCOMPLETE (2: differences only in frames with an input recorded on one side only or read and recorded by
   neither, listed in `differing_frames_inputs_unknown`; unpaired or unkeyed frames, inputs not shown unread, reads
   nobody recorded, rows the telemetry join dropped (`source.telemetry.rows_without_record`)); UNINFORMATIVE (4:
-  fewer than two distinct lit frames per side); EXACT (0).
+  fewer than two distinct lit frames per side); EQUAL-INPUTS-UNRECORDED (7: every compared byte is equal, but
+  some compared frame has an input that neither side records and no side shows unread, counted in
+  `equal_frames_inputs_unrecorded`; for example two chip recordings); EXACT (0: every compared byte is equal and
+  every input of every compared frame is recorded on both sides and equal, or shown unread). Results are
+  `vfl.strict-comparison.v2`; a stored `v1` result predates EQUAL-INPUTS-UNRECORDED, and its EXACT says only that
+  the compared bytes were equal.
 - **Controls.** `--controls` runs:
   - a planted fault: one bit flipped in a byte that is equal on both sides in a paired frame; it must add exactly
     one difference, at that place;
@@ -56,7 +65,8 @@ Either side can be an oracle running original code, a port host build, a chip re
     a valid re-render reports zero changed output frames among those counted.
 
   With `--controls`, EXACT exits 5 unless the planted fault and at least one wrong-input control fail as required.
-  Without `--controls`, EXACT exits 0.
+  Without `--controls`, EXACT exits 0. Controls change no other verdict's exit code: they do not make an
+  unrecorded input known, so EQUAL-INPUTS-UNRECORDED exits 7 with or without them.
 
 ## Importers
 
@@ -67,7 +77,9 @@ Either side can be an oracle running original code, a port host build, a chip re
   inputs; each row also keeps `rendered_ms`, and the side records `keys_from`, `frame_offset`, `profile_sha256`,
   `input_sha256`, `capture_sha256` and `request_id`. `--keys-from-trace` and `--frame-offset` are refused without
   `--wrong-input`. RNG and ADC read logs become `reads`; clock reads are not claimed (the millis() hook does not
-  see loads of `strip.now`). `--trace` adds the supplied values as `audio`. `--order` and `--stage wled014:BRI`
+  see loads of `strip.now`). `--trace` adds the supplied values as `audio` and is refused
+  unless the trace is the capture's input (`manifest.input_sha256` is the trace's digest; for a capture of the
+  board backend it is the identity the board request derives from that trace). `--order` and `--stage wled014:BRI`
   (NeoPixelBusLg `(v·(bri+1))>>8`) or `--stage wled16:BRI` (WLED 16.0.1 `color_fade` video mode,
   `colors.cpp:73-100`) are named transforms recorded in the side; they are models, not executed code.
 - `tap-stream`: a tap v3 live recording (WSF2 frames, FCHK CRC-32, MSQ1 CRC-16) that starts before the device
@@ -117,5 +129,7 @@ UART buffer is full; the next record counts the drops.
 ## Limits
 
 An unmodified factory image's wire recording has only recorder time and can pair by frame counter.
+It records no input, so a comparison with it reaches EXACT only when the other side shows every input unread;
+otherwise equal bytes end at EQUAL-INPUTS-UNRECORDED or at an earlier verdict of the order.
 A clock recorded only by the oracle leaves input coverage incomplete unless the read logs show zero clock reads
 in those frames. Time pairing needs the device's per-frame `millis()` and `strip.now`, for example from port telemetry.

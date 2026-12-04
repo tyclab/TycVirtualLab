@@ -10,7 +10,7 @@ from pathlib import Path
 
 from vfl import telemetry
 from vfl.cli import main
-from vfl.model import LabError
+from vfl.model import LabError, digest
 from vfl.strict import MIN_GAP_MS, compare, controls, exit_code, lines, planted_ok, validate
 from vfl.strict_import import (_crc16, _fade_video, from_capture, from_run_whole, from_s3tap_blob, from_tap_stream,
                                outstage)
@@ -47,10 +47,11 @@ def with_audio(doc, value=0):
     return doc
 
 
-def unread(doc):
-    """Every frame shows that the code read no rng and no audio: those inputs are then known (zero reads)."""
+def unread(doc, clock=False):
+    """Every frame shows that the code read no rng and no audio: those inputs are then known (zero reads). With
+    ``clock`` the clock is shown unread too; frame pairing needs that, because millis/now are then inputs, not keys."""
     for f in doc["frames"]:
-        f["reads"] = dict(f.get("reads", {}), rng=0, audio=0)
+        f["reads"] = dict(f.get("reads", {}), rng=0, audio=0, **(dict(clock=0) if clock else {}))
     return doc
 
 
@@ -90,8 +91,10 @@ class ValidateTests(unittest.TestCase):
 
 class CompareTests(unittest.TestCase):
     def test_exact(self):
-        r = compare(side(), side("port-host"))
-        self.assertEqual((r["verdict"], r["pairs"], r["differing_bytes"]), ("EXACT", 8, 0))
+        r = compare(unread(side()), unread(side("port-host")))
+        self.assertEqual((r["verdict"], r["exit"], r["pairs"], r["differing_bytes"]), ("EXACT", 0, 8, 0))
+        self.assertEqual(r["schema"], "vfl.strict-comparison.v2")
+        self.assertEqual(r["equal_frames_inputs_unrecorded"], dict(frames=0, inputs=[]))
 
     def test_all_paired_byte_differences_are_counted_and_the_listing_can_be_limited(self):
         right = unread(side("port-host"))
@@ -183,7 +186,7 @@ class CompareTests(unittest.TestCase):
         right = chip()
         self.assertEqual(compare(left, right, pairing="frame")["verdict"], "INCOMPLETE")
         for f in left["frames"]:
-            f["reads"] = {"audio": 0}
+            f["reads"] = {"audio": 0, "clock": 0, "rng": 0}
         self.assertEqual(compare(left, right, pairing="frame")["verdict"], "EXACT")
         for f in right["frames"]:
             f["reads"] = {"audio": 5}  # the side that did not record it did read it
@@ -261,10 +264,60 @@ class UnrecordedInputTests(unittest.TestCase):
         self.assertEqual((r["verdict"], r["differing_frames_inputs_unknown"]), ("INCOMPLETE", [3]))
         self.assertEqual(r["differing_frames_inputs_unrecorded"], [])
 
-    def test_equal_bytes_with_unrecorded_inputs_stay_exact(self):
+    def test_equal_bytes_with_unrecorded_inputs_are_not_exact(self):
+        # Two chip recordings with equal bytes: no side records the clock, rng or audio, and none shows them unread.
         r = compare(chip(), chip(), pairing="frame")
-        self.assertEqual(r["verdict"], "EXACT")
+        self.assertEqual((r["verdict"], r["exit"]), ("EQUAL-INPUTS-UNRECORDED", 7))
+        self.assertEqual((r["differing_bytes"], r["equal_frames"], r["incomplete_reasons"]), (0, 8, []))
         self.assertEqual(r["unrecorded_inputs"], ["millis", "now", "rng", "audio"])
+        self.assertEqual(r["equal_frames_inputs_unrecorded"], dict(frames=8, inputs=["millis", "now", "rng", "audio"]))
+        self.assertIn("8 equal frame(s) whose inputs millis, now, rng, audio are recorded by neither side and not "
+                      "shown unread: their equal bytes do not show equal inputs", lines(r))
+        # Static content says nothing either way and keeps its own verdict.
+        frames = [dict(frame=i, rgb="010000010000") for i in range(5)]
+        r = compare(chip(frames), chip(copy.deepcopy(frames)), pairing="frame")
+        self.assertEqual((r["verdict"], r["exit"], r["equal_frames_inputs_unrecorded"]["frames"]),
+                         ("UNINFORMATIVE", 4, 5))
+
+    def test_time_pairing_makes_only_the_clock_known(self):
+        # Equal millis/now are the key; rng and audio are recorded by neither side and not shown unread.
+        r = compare(side(), side("port-host"))
+        self.assertEqual((r["verdict"], r["exit"]), ("EQUAL-INPUTS-UNRECORDED", 7))
+        self.assertEqual(r["equal_frames_inputs_unrecorded"], dict(frames=8, inputs=["rng", "audio"]))
+        # One side showing zero reads of both in every frame makes them known.
+        self.assertEqual(compare(unread(side()), side("port-host"))["verdict"], "EXACT")
+
+    def test_one_equal_frame_with_an_unknown_input_blocks_exact(self):
+        left, right = unread(side()), unread(side("port-host"))
+        for d in (left, right):
+            d["frames"][5]["reads"].pop("rng")
+        r = compare(left, right)
+        self.assertEqual((r["verdict"], r["exit"]), ("EQUAL-INPUTS-UNRECORDED", 7))
+        self.assertEqual(r["equal_frames_inputs_unrecorded"], dict(frames=1, inputs=["rng"]))
+
+    def test_inputs_recorded_on_both_sides_and_equal_are_exact(self):
+        left, right = with_audio(side(), 3), with_audio(side("port-host"), 3)
+        for d in (left, right):
+            for f in d["frames"]:
+                f["reads"] = {"rng": 0}
+        self.assertEqual(compare(left, right)["verdict"], "EXACT")
+        for f in right["frames"]:
+            f.pop("reads")
+        for f in left["frames"]:
+            f.pop("reads")
+        self.assertEqual(compare(left, right)["equal_frames_inputs_unrecorded"], dict(frames=8, inputs=["rng"]))
+        # A declared input is recorded whatever its value: an empty list of draws or values, and the clock value 0
+        # of frame 0, are recorded and equal, under both pairings.
+        left, right = side(), side("port-host")
+        for d in (left, right):
+            d["inputs"] = ["millis", "now", "rng", "audio"]
+            for f in d["frames"]:
+                f["rng"], f["audio"] = [], []
+        self.assertEqual((left["frames"][0]["millis"], left["frames"][0]["now"]), (0, 0))
+        for pairing in ("time", "frame"):
+            r = compare(left, right, pairing=pairing)
+            self.assertEqual((r["verdict"], r["exit"], r["equal_frames_inputs_unrecorded"]["frames"]), ("EXACT", 0, 0))
+
 
 
 class FrameCounterUnderTimePairingTests(unittest.TestCase):
@@ -283,14 +336,14 @@ class FrameCounterUnderTimePairingTests(unittest.TestCase):
             right = side("port-host", **kw)
             for f in right["frames"]:
                 f["frame"] += 1
-            r = compare(side(), right)
+            r = compare(unread(side()), right)
             self.assertFalse(r["frame_counter_compared"])
             self.assertEqual(r["verdict"], "EXACT")
 
 
 class TelemetryCoverageTests(unittest.TestCase):
     def test_rows_without_a_telemetry_record_block_exact(self):
-        left = side()
+        left = unread(side())
         left["source"]["telemetry"] = dict(rows_without_record=2)
         r = compare(left, side("port-host"))
         self.assertEqual(r["verdict"], "INCOMPLETE")
@@ -312,7 +365,8 @@ class WindowTests(unittest.TestCase):
         flip(right, 0, 0)
         flip(right, 1, 0)
         flip(right, 1, 2)
-        r = compare(side(), right, pairing="frame", window=dict(first=2, last=7, reason="boot transition, 2 frames"))
+        r = compare(unread(side(), clock=True), right, pairing="frame",
+                    window=dict(first=2, last=7, reason="boot transition, 2 frames"))
         self.assertEqual(r["verdict"], "EXACT")
         self.assertEqual(r["excluded_by_window"], [dict(frame=0, differing_bytes=1), dict(frame=1, differing_bytes=2)])
         self.assertEqual(r["excluded_differing_frames"], 2)
@@ -324,7 +378,8 @@ class WindowTests(unittest.TestCase):
         right = chip()
         del right["frames"][3]
         self.assertEqual(compare(side(), right, pairing="frame")["unpaired"]["left"], 1)
-        r = compare(side(), right, pairing="frame", window=dict(first=4, last=7, reason="after the gap"))
+        r = compare(unread(side(), clock=True), right, pairing="frame",
+                    window=dict(first=4, last=7, reason="after the gap"))
         self.assertEqual(r["verdict"], "EXACT")
         self.assertEqual(r["excluded_by_window_one_side"], {"left": 1, "right": 0})
 
@@ -362,11 +417,19 @@ class ControlTests(unittest.TestCase):
         self.assertFalse(planted_ok(base, dict(planted, differing_bytes=2), dict(frame=4, led=1, channel="R")))
 
     def test_wrong_input_control_needs_a_rerender(self):
-        c = controls(side(), side("port-host"))
+        c = controls(unread(side()), side("port-host"))
         self.assertEqual(c["wrong_input"]["status"], "not run: no re-rendered side supplied")
         self.assertFalse(c["ok"])
+        self.assertEqual(c["schema"], "vfl.strict-controls.v2")
+        r = compare(unread(side()), side("port-host"))
+        self.assertEqual((r["verdict"], exit_code(r, c), exit_code(r)), ("EXACT", 5, 0))
+
+    def test_passed_controls_never_turn_unrecorded_inputs_into_exact(self):
+        c = controls(side(), side("port-host"), rerenders=[rerendered(flip(side("port-host"), 5, 2, 3))])
+        self.assertTrue(c["ok"])
+        self.assertEqual(c["baseline"]["verdict"], "EQUAL-INPUTS-UNRECORDED")
         r = compare(side(), side("port-host"))
-        self.assertEqual(exit_code(r, c), 5)
+        self.assertEqual((r["verdict"], exit_code(r, c), exit_code(r)), ("EQUAL-INPUTS-UNRECORDED", 7, 7))
 
     def test_exit_5_never_hides_a_difference(self):
         right = flip(unread(side("port-host")), 2, 0)
@@ -539,6 +602,35 @@ class RerenderVerificationTests(unittest.TestCase):
         self.assertTrue(c["wrong_input"]["runs"][0]["valid"] and c["wrong_input"]["failed_as_required"])
 
 
+class StrictCliTests(unittest.TestCase):
+    def run_strict(self, left, right, *extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "left.json").write_text(json.dumps(left))
+            (tmp / "right.json").write_text(json.dumps(right))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main(["strict", str(tmp / "left.json"), str(tmp / "right.json"), "--out",
+                             str(tmp / "report.json"), *extra])
+            return code, out.getvalue(), json.loads((tmp / "report.json").read_text())
+
+    def test_equal_bytes_with_unrecorded_inputs_exit_7_and_say_so(self):
+        for extra in ((), ("--controls",)):
+            code, text, report = self.run_strict(chip(), chip(), "--pairing", "frame", *extra)
+            self.assertEqual(code, 7)
+            self.assertTrue(text.startswith("verdict EQUAL-INPUTS-UNRECORDED "), text)
+            self.assertIn("8 equal frame(s) whose inputs millis, now, rng, audio are recorded by neither side", text)
+            self.assertNotIn("EXACT", text)
+            self.assertEqual((report["schema"], report["verdict"], report["exit"]),
+                             ("vfl.strict-comparison.v2", "EQUAL-INPUTS-UNRECORDED", 7))
+        # The same bytes with every input shown unread: EXACT, exit 0, and 5 under --controls without a re-render.
+        code, text, report = self.run_strict(unread(side()), unread(side("port-host")))
+        self.assertEqual((code, report["verdict"]), (0, "EXACT"))
+        self.assertTrue(text.startswith("verdict EXACT "), text)
+        code, _, report = self.run_strict(unread(side()), unread(side("port-host")), "--controls")
+        self.assertEqual((code, report["controls"]["schema"]), (5, "vfl.strict-controls.v2"))
+
+
 class OutputStageTests(unittest.TestCase):
     def test_wled16_video_fade_matches_hand_computation(self):
         # colors.cpp:73-100: (c*45+127)>>8, bit 0 for channels above (max>>2)+1 = 26
@@ -569,6 +661,11 @@ def keys(times):
     return {"frames": [dict(time_us=t) for t in times]}
 
 
+def audio_trace(values):
+    return {"schema": "vfl.trace.v1", "frames": [dict(index=i, time_us=23_000 * i + 500, values=[v])
+                                                for i, v in enumerate(values)]}
+
+
 class CaptureImportTests(unittest.TestCase):
     def test_injected_time_rng_and_no_clock_claim(self):
         doc = from_capture(capture(), bus="mapped", kind="oracle", label="o", order="GRB",
@@ -590,6 +687,38 @@ class CaptureImportTests(unittest.TestCase):
         self.assertEqual(doc["source"]["wrong_input"]["frame_offset"], 1)
         self.assertEqual((doc["source"]["frame_offset"], doc["source"]["keys_from"]), (1, "capture"))
         self.assertIn("call number - 1", doc["frame_counter"]["note"])
+
+    def test_trace_must_be_the_captures_input(self):
+        trace = audio_trace([1, 2, 3, 4])
+        other = audio_trace([101, 102, 103, 104])  # same length, other values
+        run = capture(input_sha=digest(trace))
+        doc = from_capture(run, bus="mapped", kind="oracle", label="o", trace=trace, origin_evidence=EVIDENCE)
+        self.assertEqual((doc["inputs"], [f["audio"] for f in doc["frames"]]),
+                         (["millis", "now", "rng", "audio"], [[1], [2], [3], [4]]))
+        with self.assertRaisesRegex(LabError, "not the capture's input"):
+            from_capture(run, bus="mapped", kind="oracle", label="o", trace=other, origin_evidence=EVIDENCE)
+        # The board identity belongs to board captures: on any other capture it binds nothing.
+        from vfl.board import input_identity, trace_input
+        forged = capture(input_sha=input_identity(*trace_input(other)))
+        with self.assertRaisesRegex(LabError, "not the capture's input"):
+            from_capture(forged, bus="mapped", kind="oracle", label="o", trace=other, origin_evidence=EVIDENCE)
+        unbound = capture(input_sha=digest(trace))
+        del unbound["manifest"]["input_sha256"]  # a capture that does not say what it was given
+        with self.assertRaisesRegex(LabError, "not the capture's input"):
+            from_capture(unbound, bus="mapped", kind="oracle", label="o", trace=trace, origin_evidence=EVIDENCE)
+        # Two runs on different audio, both imported with the first run's trace, would compare as equal audio.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "capture.json").write_text(json.dumps(capture(input_sha=digest(other))))
+            (tmp / "trace.json").write_text(json.dumps(trace))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = main(["strict-import", "capture", str(tmp / "capture.json"), "--bus", "mapped", "--side-kind",
+                             "port-host", "--label", "h", "--origin-evidence", EVIDENCE, "--trace",
+                             str(tmp / "trace.json"), "--out", str(tmp / "side.json")])
+            self.assertEqual(code, 2)
+            self.assertIn("not the capture's input", err.getvalue())
+            self.assertFalse((tmp / "side.json").exists())
 
     def test_capture_import_needs_origin_evidence(self):
         with self.assertRaisesRegex(LabError, "evidence"):
@@ -820,8 +949,8 @@ class BootClaimTests(unittest.TestCase):
         return compare(boot_side(), right, pairing="frame")
 
     def test_unaltered_claim_pairs(self):
-        r = self.pair(lambda d: None)
-        self.assertEqual((r["verdict"], r["pairing_problems"]), ("EXACT", []))
+        r = self.pair(lambda d: None)  # two wire recordings: the counters pair, no side records an input
+        self.assertEqual((r["verdict"], r["pairing_problems"]), ("EQUAL-INPUTS-UNRECORDED", []))
 
     def test_altered_claims_invalidate_the_counter(self):
         def gap(d):
@@ -942,7 +1071,7 @@ class S3TapTests(unittest.TestCase):
         self.assertEqual((doc["source"]["first_effect_frame"], doc["source"]["boot_frames"]["frames"]), (1, 1))
         self.assertGreaterEqual(doc["source"]["boot_frames"]["gap_ms"], 900)
         r = compare(doc, copy.deepcopy(doc), pairing="frame")
-        self.assertEqual((r["verdict"], r["pairing_problems"]), ("EXACT", []))
+        self.assertEqual((r["verdict"], r["pairing_problems"]), ("EQUAL-INPUTS-UNRECORDED", []))
         data, _ = blob(frames, gaps=gaps, lost_at=(points[2] - 400 * 8000, points[2] - 400 * 8000 + 1))
         self.assertFalse(s3(data, after_gap_ms=500, first_effect_frame=1)["source"]["origin_proven"])
 

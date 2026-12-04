@@ -84,11 +84,15 @@ def parser():
     c.add_argument("--unverified", action="store_true", help="explicitly compare standalone imports without completed-run verification")
     c.add_argument("--out")
     s = sub.add_parser("strict", help="compare frame bytes by recorded keys and report input coverage and mismatches",
-                       epilog="exit codes: 0 EXACT, 1 DIFFERENT (a frame differs whose every input is recorded and "
+                       epilog="exit codes: 0 EXACT (every compared byte equal and every input of every compared "
+                              "frame recorded on both sides and equal, or shown unread), "
+                              "1 DIFFERENT (a frame differs whose every input is recorded and "
                               "equal or shown unread), 2 INCOMPLETE, 3 INPUT-MISMATCH, 4 UNINFORMATIVE, "
                               "5 EXACT with --controls unless the planted fault and a wrong-input control fail as required, "
                               "6 DIFFERENT-INPUTS-UNRECORDED (bytes differ while "
-                              "some input of every differing frame is recorded by neither side)")
+                              "some input of every differing frame is recorded by neither side), "
+                              "7 EQUAL-INPUTS-UNRECORDED (every compared byte equal while some input of a compared "
+                              "frame is recorded by neither side and not shown unread; --controls does not change it)")
     s.add_argument("left", help="vfl.strict-frames.v1 file")
     s.add_argument("right", help="vfl.strict-frames.v1 file")
     s.add_argument("--pairing", choices=["time", "frame"], default="time",
