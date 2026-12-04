@@ -14,9 +14,16 @@ INCOMPLETE whatever the bytes say. Then INPUT-MISMATCH (bytes from different inp
 implementation), DIFFERENT (a frame differs whose every input is recorded on both sides and equal, or shown unread),
 DIFFERENT-INPUTS-UNRECORDED (bytes differ, but in every differing frame some input is recorded by neither side and
 not shown unread), INCOMPLETE (differences only in frames with an input recorded on one side only or read and
-recorded by neither, frames not compared, inputs not observed, rows the telemetry join dropped), UNINFORMATIVE, EXACT.
-Exit codes: EXACT 0, DIFFERENT 1, INCOMPLETE 2, INPUT-MISMATCH 3, UNINFORMATIVE 4, DIFFERENT-INPUTS-UNRECORDED 6.
-With controls enabled, EXACT exits 5 unless the planted fault and at least one wrong-input control fail as required.
+recorded by neither, frames not compared, inputs not observed, rows the telemetry join dropped), UNINFORMATIVE,
+EQUAL-INPUTS-UNRECORDED (every compared byte is equal, but in some frame an input is recorded by neither side and
+not shown unread: equal bytes do not show equal inputs), EXACT (every compared byte is equal and every input of
+every compared frame is recorded on both sides and equal, or shown unread).
+Exit codes: EXACT 0, DIFFERENT 1, INCOMPLETE 2, INPUT-MISMATCH 3, UNINFORMATIVE 4, DIFFERENT-INPUTS-UNRECORDED 6,
+EQUAL-INPUTS-UNRECORDED 7. With controls enabled, EXACT exits 5 unless the planted fault and at least one
+wrong-input control fail as required; controls change no other verdict's exit code.
+
+Results are ``vfl.strict-comparison.v2``. A stored ``v1`` result was made before EQUAL-INPUTS-UNRECORDED existed:
+its EXACT says only that the compared bytes were equal, and its ``unrecorded_inputs`` names what nobody recorded.
 """
 
 from __future__ import annotations
@@ -29,8 +36,10 @@ from collections import Counter
 from .model import LabError, choice, integer, mapping, require
 
 SCHEMA = "vfl.strict-frames.v1"
+RESULT_SCHEMA = "vfl.strict-comparison.v2"
+CONTROLS_SCHEMA = "vfl.strict-controls.v2"
 VERDICT_EXIT = {"EXACT": 0, "DIFFERENT": 1, "INCOMPLETE": 2, "INPUT-MISMATCH": 3, "UNINFORMATIVE": 4,
-                "DIFFERENT-INPUTS-UNRECORDED": 6}
+                "DIFFERENT-INPUTS-UNRECORDED": 6, "EQUAL-INPUTS-UNRECORDED": 7}
 CONTROLS_NOT_FAILED_EXIT = 5
 TIME_SOURCES = {"injected", "telemetry", "recorder", "none"}
 KINDS = {"oracle", "port-host", "chip", "emulator", "prediction"}
@@ -285,6 +294,7 @@ def _compare(left, right, *, pairing="time", window=None, max_listed=None):
                    and not _counter_problems(left, "left") and not _counter_problems(right, "right"))
     declared = {"left": set(left.get("inputs", [])), "right": set(right.get("inputs", []))}
     input_mismatches, unobserved, unrecorded_reads, diffs, per_frame = [], {}, {}, [], []
+    equal_unrecorded, equal_unrecorded_names = 0, set()  # equal frames with an input nobody recorded or showed unread
     lit = {"left": set(), "right": set()}
     for k in paired:
         a, b = li[k], ri[k]
@@ -328,6 +338,9 @@ def _compare(left, right, *, pairing="time", window=None, max_listed=None):
             diffs.extend(frame_diffs)
             per_frame.append(dict(frame=label, bytes=len(frame_diffs), leds=len({d["led"] for d in frame_diffs}),
                                   inputs_unknown=unknown, inputs_unrecorded=unrecorded))
+        elif unrecorded:
+            equal_unrecorded += 1
+            equal_unrecorded_names.update(unrecorded)
     for name, n in sorted(unobserved.items()):
         coverage.append(f"input {name} recorded on one side only and not shown unread in {n} frame(s)")
     for name, n in sorted(unrecorded_reads.items()):
@@ -364,11 +377,13 @@ def _compare(left, right, *, pairing="time", window=None, max_listed=None):
         verdict = "INCOMPLETE"
     elif not informative:
         verdict = "UNINFORMATIVE"
-    else:
+    elif equal_unrecorded:  # every byte equal, but some input of such a frame is recorded by nobody
+        verdict = "EQUAL-INPUTS-UNRECORDED"
+    else:  # every byte equal, every input of every compared frame recorded and equal or shown unread
         verdict = "EXACT"
     listed = diffs if max_listed is None else diffs[:max_listed]
     return dict(
-        schema="vfl.strict-comparison.v1", verdict=verdict, exit=VERDICT_EXIT[verdict], pairing=pairing,
+        schema=RESULT_SCHEMA, verdict=verdict, exit=VERDICT_EXIT[verdict], pairing=pairing,
         window=rule,
         left=dict(source=left["source"], time=left["time"], frame_counter=left.get("frame_counter"),
                   sha256=side_digest(left)),
@@ -381,12 +396,15 @@ def _compare(left, right, *, pairing="time", window=None, max_listed=None):
         input_mismatches=input_mismatches, frame_counter_compared=frame_input,
         differing_frames=len(per_frame), differing_bytes=len(diffs), equal_frames=len(paired) - len(per_frame),
         differing_frames_inputs_unknown=unknown_diff, differing_frames_inputs_unrecorded=unrecorded_diff,
+        equal_frames_inputs_unrecorded=dict(frames=equal_unrecorded,
+                                            inputs=sorted(equal_unrecorded_names, key=INPUTS.index)),
         excluded_by_window=excluded, excluded_by_window_one_side=excluded_one_side,
         excluded_differing_frames=sum(1 for e in excluded if e["differing_bytes"]),
         distinct_lit_frames={"left": len(lit["left"]), "right": len(lit["right"])}, informative=informative,
         per_frame=per_frame, differences=listed, differences_listed=len(listed),
         rule="Frames pair by equal recorded keys. differing_bytes counts every byte difference in the compared pairs. "
-             "differences_listed counts those included.")
+             "differences_listed counts those included. EXACT needs every input of every compared frame recorded on "
+             "both sides and equal, or shown unread; equal bytes without that are EQUAL-INPUTS-UNRECORDED.")
 
 
 def _some(labels, n=20):
@@ -542,7 +560,7 @@ def controls(left, right, *, pairing="time", window=None, rerenders=()):
     w_ok = any(r["failed_as_required"] for r in wrong)
     if planted is not None:
         planted["differences"] = [d for d in planted["differences"] if d["frame"] == where["frame"]][:5]
-    return dict(schema="vfl.strict-controls.v1", baseline=_summary(base),
+    return dict(schema=CONTROLS_SCHEMA, baseline=_summary(base),
                 planted_fault=dict(where=where, result=_summary(planted) if planted else None,
                                    failed_as_required=p_ok,
                                    status="run" if planted is not None else "not applicable: no equal byte in a pair"),
@@ -554,7 +572,8 @@ def controls(left, right, *, pairing="time", window=None, rerenders=()):
 
 
 def exit_code(result, controls_report=None):
-    """Return the verdict's exit code, or 5 for EXACT with a supplied control report whose ``ok`` is false."""
+    """Return the verdict's exit code, or 5 for EXACT with a supplied control report whose ``ok`` is false. Controls
+    never turn another verdict into exit 0: they do not make an unrecorded input known."""
     if controls_report is not None and result["verdict"] == "EXACT" and not controls_report["ok"]:
         return CONTROLS_NOT_FAILED_EXIT
     return result["exit"]
@@ -586,6 +605,10 @@ def lines(result, limit=40):
     out += [f"incomplete: {r}" for r in result["incomplete_reasons"]]
     if result["unrecorded_inputs"]:
         out.append("inputs recorded by neither side: " + ", ".join(result["unrecorded_inputs"]))
+    eq = result["equal_frames_inputs_unrecorded"]
+    if eq["frames"]:
+        out.append(f"{eq['frames']} equal frame(s) whose inputs {', '.join(eq['inputs'])} are recorded by neither side "
+                   f"and not shown unread: their equal bytes do not show equal inputs")
     out += [f"input mismatch: frame {m['frame']} {m['input']} left {m['left']} right {m['right']}"
             for m in result["input_mismatches"][:limit]]
     shown = result["differences"][:limit]

@@ -64,7 +64,9 @@ still differs from the chip; `glorb-audio` accepts PCM at its declared routine b
 See [device details](docs/devices.md) and the [measured audio workflow](docs/calibration.md).
 
 `tycvl strict` pairs frames by recorded clock values or counters from a common origin.
-Matching bytes can yield `EXACT` with inputs unrecorded on both sides. Use `--controls`
+Matching bytes yield `EXACT` (exit 0) only when every input of every compared frame is recorded on both sides
+and equal, or shown unread; with an input that neither side records they yield `EQUAL-INPUTS-UNRECORDED`
+(exit 7). Use `--controls`
 for a planted fault and `--rerender` to supply a wrong-input run. See [strict comparison](docs/strict.md).
 All commands can also be invoked as `python3 -m vfl` from a checkout.
 
