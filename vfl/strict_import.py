@@ -81,14 +81,14 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
                  origin_evidence=None, keys_from_trace=None, frame_offset=0, wrong_input=None):
     """A completed TycVirtualLab ``vfl.capture.v1`` (original code in Ghidra/QEMU, or a host build).
 
-    The harness supplied each frame's time, so millis/now are injected inputs (``time_us // 1000``, the value the
-    profile's scheduler boundary writes). RNG and ADC read logs become ``reads``; clock reads are not claimed, because
+    Scheduled harness time supplies millis/now unless a host records its separate renderer clocks; older GLORB
+    captures without those clocks cannot claim exact time. RNG and ADC read logs become ``reads``; clock reads are not claimed, because
     the millis() hook does not see the effect's loads of strip.now. Supplied trace values become ``audio``; the trace
     must be the capture's own input (``manifest.input_sha256`` is the trace's digest; for a capture of the board
     backend it is the identity the board request derives from that trace), otherwise the import is refused: values
     of another trace are not what this run was given.
 
-    Each row keeps ``rendered_ms``, the time the harness rendered it with. The side records ``keys_from`` and
+    Each clocked row keeps ``rendered_ms`` and ``rendered_now``, the clocks supplied to the renderer. The side records ``keys_from`` and
     ``frame_offset``, the capture's digest and its run id, so a re-render control can be told from a relabel.
 
     A re-rendered wrong-input side: ``wrong_input`` = {"input", "change", "replaces"} names what was changed;
@@ -100,6 +100,7 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
     validate_capture(capture)
     origin_evidence = _evidence(origin_evidence, "a capture import")
     m = capture["manifest"]
+    exact_clock = m["backend"] != "glorb-host-v1" or all("renderer_clock" in f for f in capture["frames"])
     spec = next((b for b in capture["buses"] if b["id"] == bus), None)
     require(spec is not None, f"capture has no bus {bus}")
     require(type(frame_offset) is int and frame_offset >= 0, "frame_offset must be >= 0")
@@ -140,8 +141,12 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
             data = outstage(data, stage)
         label_index = index - frame_offset
         t = keys_from_trace["frames"][label_index]["time_us"] if keys_from_trace is not None else f["time_us"]
-        row = dict(frame=label_index, millis=t // 1000, now=t // 1000, rendered_ms=f["time_us"] // 1000,
-                   rgb=data.hex())
+        row = dict(frame=label_index, rgb=data.hex())
+        if exact_clock:
+            clock = f.get("renderer_clock", dict(millis=f["time_us"] // 1000, now=f["time_us"] // 1000))
+            row.update(millis=t // 1000 if keys_from_trace is not None else clock["millis"],
+                       now=t // 1000 if keys_from_trace is not None else clock["now"],
+                       rendered_ms=clock["millis"], rendered_now=clock["now"])
         r = reads.get(index, {})
         row_reads = {name: len(r.get(log, [])) for name, log in (("rng", "rng"), ("audio", "adc")) if logs[log]}
         if row_reads:
@@ -153,7 +158,7 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
         if trace is not None:
             row["audio"] = list(trace["frames"][index]["values"])
         frames.append(row)
-    inputs = ["millis", "now"] + (["rng"] if logs["rng"] else []) + (["audio"] if trace is not None else [])
+    inputs = (["millis", "now"] if exact_clock else []) + (["rng"] if logs["rng"] else []) + (["audio"] if trace is not None else [])
     transforms = []
     if dst != src_order:
         transforms.append(f"order {src_order}->{dst}")
@@ -169,7 +174,8 @@ def from_capture(capture, *, bus, kind, label, order=None, stage=None, trace=Non
         source["wrong_input"] = dict(wrong_input, frame_offset=frame_offset,
                                      keys="correct trace" if keys_from_trace is not None else "capture")
     doc = dict(schema=SCHEMA, leds=spec["pixels"], order=dst, inputs=inputs, source=source,
-               time=dict(source="injected", exact=True, units="ms = time_us // 1000 written by the scheduler boundary"),
+               time=dict(source="injected" if exact_clock else "none", exact=exact_clock,
+                         units="renderer millis/now in ms" if exact_clock else "renderer clocks not recorded"),
                frame_counter=dict(origin=origin, complete=True,
                                   note="frame index = renderer call number from the harness start" +
                                        (f"; here frame = renderer call number - {frame_offset} (relabelled for a "

@@ -117,6 +117,13 @@ class HostTests(unittest.TestCase):
         result = load_completed_capture(run_capture(profile_path, trace_path, self.root/'clock-run'))
         self.assertEqual([frame['buses']['mapped'] for frame in result['frames']],
                          ['000001', '101001', '200001', '301001'])
+        from vfl.strict_import import from_capture
+        side = from_capture(result, bus='mapped', kind='port-host', label='clock fixture',
+                            origin_evidence='native fixture renderer calls')
+        self.assertEqual([(f['millis'], f['now']) for f in side['frames']],
+                         [(0, 0), (16, 16), (32, 0), (48, 16)])
+        self.assertEqual([(f['rendered_ms'], f['rendered_now']) for f in side['frames']],
+                         [(0, 0), (16, 16), (32, 0), (48, 16)])
 
     def test_host_abi_and_large_mask_are_explicit(self):
         abi=self.build['host_abi']

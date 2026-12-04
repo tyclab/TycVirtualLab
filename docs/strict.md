@@ -54,7 +54,7 @@ Either side can be an oracle running original code, a port host build, a chip re
     for nothing) unless it shows it is a separate render by the same renderer and output path: `backend`,
     `execution_kind`, `profile_sha256`, `bus` and `transforms` equal to the replaced side's; `input_sha256` and
     `capture_sha256` recorded on both and different, and a different `request_id` when the replaced side records one. These checks read declarations: a relabel retaining its capture digest fails, but an edited copy with changed declared digests and run identity can pass. The declared kind must match what the sides
-    show changed: a frame offset only for a wrong history; a rendered clock (`rendered_ms`) other than the replaced
+    show changed: a frame offset only for a wrong history; a rendered clock (`rendered_ms`, `rendered_now`) other than the replaced
     side's, in any compared frame, only for a wrong clock (so a history render drawn at a neighbour's time, a
     relabel in effect, is refused); a wrong rng or audio only when that input is recorded on both sides. Only frames
     that carry the declared change count: for a wrong clock, frames rendered with another clock; for rng or audio,
@@ -72,8 +72,7 @@ Either side can be an oracle running original code, a port host build, a chip re
 `tycvl strict-import`:
 
 - Every importer needs `--origin-evidence`; no importer supplies a default text for it.
-- `capture`: a completed `vfl.capture.v1`. The harness wrote each frame's time, so `millis`/`now` are injected
-  inputs; each row also keeps `rendered_ms`, and the side records `keys_from`, `frame_offset`, `profile_sha256`,
+- `capture`: a completed `vfl.capture.v1`. Scheduled harness times supply `millis`/`now`; GLORB host captures use their recorded renderer clocks and cannot claim exact time without them; each clocked row also keeps `rendered_ms` and `rendered_now`, and the side records `keys_from`, `frame_offset`, `profile_sha256`,
   `input_sha256`, `capture_sha256` and `request_id`. `--keys-from-trace` and `--frame-offset` are refused without
   `--wrong-input`. RNG and ADC read logs become `reads`; clock reads are not claimed (the millis() hook does not
   see loads of `strip.now`). `--trace` adds the supplied values as `audio` and is refused

@@ -116,7 +116,7 @@ def validate(doc):
             integer(f["frame"], f"frame {i} counter", -(2**31), 2**63 - 1)
             require(previous is None or f["frame"] > previous, "frame counters must strictly increase")
             previous = f["frame"]
-        for key in ("millis", "now", "rendered_ms"):
+        for key in ("millis", "now", "rendered_ms", "rendered_now"):
             if key in f:
                 integer(f[key], f"frame {i} {key}", 0, 2**64 - 1)
         for key in ("rng", "audio"):
@@ -462,9 +462,9 @@ def _clock(frame):
 
 
 def _rendered_clock(frame):
-    """The clock the renderer ran with: ``rendered_ms`` (a capture's own frame time), else the recorded keys."""
+    """The clocks supplied to the renderer, falling back to the recorded keys."""
     if "rendered_ms" in frame:
-        return frame["rendered_ms"], frame["rendered_ms"]
+        return frame["rendered_ms"], frame.get("rendered_now", frame["rendered_ms"])
     return _clock(frame)
 
 

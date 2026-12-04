@@ -688,6 +688,15 @@ def audio_trace(values):
 
 
 class CaptureImportTests(unittest.TestCase):
+    def test_host_capture_without_recorded_clocks_is_incomplete(self):
+        cap = capture()
+        cap['manifest']['backend'] = 'glorb-host-v1'
+        doc = from_capture(cap, bus='mapped', kind='port-host', label='old host', origin_evidence=EVIDENCE)
+        self.assertFalse(doc['time']['exact'])
+        self.assertNotIn('now', doc['inputs'])
+        self.assertNotIn('millis', doc['frames'][0])
+        self.assertEqual(compare(doc, another_run(doc))['verdict'], 'INCOMPLETE')
+
     def test_injected_time_rng_and_no_clock_claim(self):
         doc = from_capture(capture(), bus="mapped", kind="oracle", label="o", order="GRB",
                            origin_evidence=EVIDENCE)
