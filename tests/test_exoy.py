@@ -93,7 +93,7 @@ class ExoySetupTests(unittest.TestCase):
         with self.assertRaises(LabError): compile_commands(profile, trace, _asset_paths(profile))
 
 
-    def test_adc_packets_execute_original_microphone_code(self):
+    def test_adc_profile_leaves_microphone_routine_unhooked_and_requests_entry_observation(self):
         trace = exoy.smoke_trace(2)
         profile = self.build(trace=trace)
         config = profile["backend"]["options"]["ghidra"]

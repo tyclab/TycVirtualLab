@@ -93,7 +93,7 @@ class CompareTests(unittest.TestCase):
         r = compare(side(), side("port-host"))
         self.assertEqual((r["verdict"], r["pairs"], r["differing_bytes"]), ("EXACT", 8, 0))
 
-    def test_every_difference_in_every_frame_is_listed(self):
+    def test_all_paired_byte_differences_are_counted_and_the_listing_can_be_limited(self):
         right = unread(side("port-host"))
         flip(right, 3, 1, 4)
         flip(right, 3, 5, 1)
@@ -106,6 +106,9 @@ class CompareTests(unittest.TestCase):
         self.assertEqual([p["frame"] for p in r["per_frame"]], [3, 6, 7])
         self.assertEqual(r["differing_frames"], 3)
         self.assertTrue(any("diff frame 7 led 0 G" in x for x in lines(r)))
+        limited = compare(unread(side()), right, max_listed=1)
+        self.assertEqual((limited["differing_bytes"], limited["differences_listed"]), (4, 1))
+        self.assertIn("... 3 more differing bytes", lines(limited))
 
     def test_input_mismatch_outranks_bytes(self):
         left = unread(with_audio(side()))
@@ -381,7 +384,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(c["wrong_input"]["runs"][0]["dependence_changed_frames"], 1)
         self.assertTrue(c["ok"])
 
-    def test_rerender_without_change_shows_independence(self):
+    def test_wrong_clock_rerender_with_unchanged_output_does_not_fail_as_required(self):
         c = controls(side(), side("port-host"), rerenders=[rerendered(side("port-host"))])
         self.assertFalse(c["wrong_input"]["failed_as_required"])
         self.assertEqual(c["independent_of"], ["clock"])

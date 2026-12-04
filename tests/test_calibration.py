@@ -55,7 +55,7 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(result["excluded_censored"], 1)
         self.assertEqual(result["channels"][0]["bias"], 0)
 
-    def test_pcm_prediction_matches_known_tone_and_rejects_other_band(self):
+    def test_pcm_model_predicts_both_channel_levels_for_a_synthetic_1khz_tone(self):
         pcm = synthesize(duration_us=220000, frequencies_hz=[1000], amplitude=.25)
         model = CalibratedFrontend(fixture(), 48000)
         model.feed(pcm.samples)

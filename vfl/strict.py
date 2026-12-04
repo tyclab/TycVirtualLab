@@ -1,8 +1,8 @@
-"""Strict frame comparison: same recorded inputs, recorded pairing keys, exact bytes, every difference listed.
+"""Compare output bytes for frames paired by recorded keys and report input coverage and mismatches.
 
 A side is a ``vfl.strict-frames.v1`` document: per frame its pairing key (``frame``: counter from a declared
-origin, and/or ``millis``/``now``: the clock values the renderer used), the inputs it consumed (``rng`` draws,
-``audio`` values), the code's observed input reads where known (``reads``), and the output bytes (``rgb``).
+origin, and/or ``millis``/``now``: the clock values the renderer used), any recorded ``rng`` draws and ``audio``
+values, observed input reads (``reads``), and the output bytes (``rgb``).
 
 Frames are paired only by equal recorded keys. This module has no offset, shift, search or fit: a frame whose key
 one side lacks is unpaired or unkeyed, and the report counts it. A window is an explicit rule with a stated reason;
@@ -15,8 +15,8 @@ implementation), DIFFERENT (a frame differs whose every input is recorded on bot
 DIFFERENT-INPUTS-UNRECORDED (bytes differ, but in every differing frame some input is recorded by neither side and
 not shown unread), INCOMPLETE (differences only in frames with an input recorded on one side only or read and
 recorded by neither, frames not compared, inputs not observed, rows the telemetry join dropped), UNINFORMATIVE, EXACT.
-Exit codes: EXACT 0, DIFFERENT 1, INCOMPLETE 2, INPUT-MISMATCH 3, UNINFORMATIVE 4, DIFFERENT-INPUTS-UNRECORDED 6;
-5 = EXACT whose controls did not fail as required (an EXACT without working controls is not evidence).
+Exit codes: EXACT 0, DIFFERENT 1, INCOMPLETE 2, INPUT-MISMATCH 3, UNINFORMATIVE 4, DIFFERENT-INPUTS-UNRECORDED 6.
+With controls enabled, EXACT exits 5 unless the planted fault and at least one wrong-input control fail as required.
 """
 
 from __future__ import annotations
@@ -385,7 +385,8 @@ def _compare(left, right, *, pairing="time", window=None, max_listed=None):
         excluded_differing_frames=sum(1 for e in excluded if e["differing_bytes"]),
         distinct_lit_frames={"left": len(lit["left"]), "right": len(lit["right"])}, informative=informative,
         per_frame=per_frame, differences=listed, differences_listed=len(listed),
-        rule="pairs by equal recorded keys only; no offset, shift or fit; every differing byte is listed")
+        rule="Frames pair by equal recorded keys. differing_bytes counts every byte difference in the compared pairs. "
+             "differences_listed counts those included.")
 
 
 def _some(labels, n=20):
@@ -532,8 +533,7 @@ def rerender_control(left, right, wrong, *, pairing, window=None):
 
 
 def controls(left, right, *, pairing="time", window=None, rerenders=()):
-    """Baseline, the planted fault and the re-rendered wrong-input controls. ``ok`` needs the planted fault to fail
-    as required and at least one re-rendered wrong input to change compared output."""
+    """Run the planted fault and any supplied wrong-input re-renders against the baseline."""
     base = compare(left, right, pairing=pairing, window=window)
     faulty, where = planted_fault(left, right, pairing, window)
     planted = compare(left, faulty, pairing=pairing, window=window) if faulty is not None else None
@@ -554,7 +554,7 @@ def controls(left, right, *, pairing="time", window=None, rerenders=()):
 
 
 def exit_code(result, controls_report=None):
-    """The verdict's exit code; an EXACT whose controls did not both fail as required exits 5."""
+    """Return the verdict's exit code, or 5 for EXACT with a supplied control report whose ``ok`` is false."""
     if controls_report is not None and result["verdict"] == "EXACT" and not controls_report["ok"]:
         return CONTROLS_NOT_FAILED_EXIT
     return result["exit"]
@@ -588,8 +588,9 @@ def lines(result, limit=40):
         out.append("inputs recorded by neither side: " + ", ".join(result["unrecorded_inputs"]))
     out += [f"input mismatch: frame {m['frame']} {m['input']} left {m['left']} right {m['right']}"
             for m in result["input_mismatches"][:limit]]
-    for d in result["differences"][:limit]:
+    shown = result["differences"][:limit]
+    for d in shown:
         out.append(f"diff frame {d['frame']} led {d['led']} {d['channel']} left {d['left']} right {d['right']}")
-    if result["differing_bytes"] > limit:
-        out.append(f"... {result['differing_bytes'] - limit} more differing bytes in the full listing")
+    if result["differing_bytes"] > len(shown):
+        out.append(f"... {result['differing_bytes'] - len(shown)} more differing bytes")
     return out

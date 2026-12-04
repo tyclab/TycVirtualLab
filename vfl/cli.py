@@ -83,10 +83,11 @@ def parser():
                    help="both captures come from one implementation: a repeatability check, not a comparison of two")
     c.add_argument("--unverified", action="store_true", help="explicitly compare standalone imports without completed-run verification")
     c.add_argument("--out")
-    s = sub.add_parser("strict", help="strict comparison: recorded keys, equal inputs, exact bytes, all differences",
+    s = sub.add_parser("strict", help="compare frame bytes by recorded keys and report input coverage and mismatches",
                        epilog="exit codes: 0 EXACT, 1 DIFFERENT (a frame differs whose every input is recorded and "
-                              "equal or shown unread), 2 INCOMPLETE, 3 INPUT-MISMATCH, 4 UNINFORMATIVE, 5 EXACT whose "
-                              "controls did not fail as required, 6 DIFFERENT-INPUTS-UNRECORDED (bytes differ while "
+                              "equal or shown unread), 2 INCOMPLETE, 3 INPUT-MISMATCH, 4 UNINFORMATIVE, "
+                              "5 EXACT with --controls unless the planted fault and a wrong-input control fail as required, "
+                              "6 DIFFERENT-INPUTS-UNRECORDED (bytes differ while "
                               "some input of every differing frame is recorded by neither side)")
     s.add_argument("left", help="vfl.strict-frames.v1 file")
     s.add_argument("right", help="vfl.strict-frames.v1 file")
@@ -102,7 +103,7 @@ def parser():
     s.add_argument("--rerender", action="append", default=[],
                    help="a side re-rendered by the same renderer with a declared wrong input (repeatable)")
     s.add_argument("--diffs", help="write every differing byte as TSV: frame, led, channel, left, right")
-    s.add_argument("--out", help="write the JSON report")
+    s.add_argument("--out", help="write the JSON report with up to 200 listed byte differences")
     si = sub.add_parser("strict-import", help="convert a capture or recording into a vfl.strict-frames.v1 side")
     si.add_argument("kind", choices=["capture", "tap-stream", "s3tap-blob", "run-whole"])
     si.add_argument("path", help="capture.json, tap .raw recording, S3 tap capture blob, or run_whole folder")
@@ -371,9 +372,9 @@ def main(argv=None):
                           f"({run['counted']}; {run['compared_frames']} compared) -> "
                           f"{'FAILED as required' if run['failed_as_required'] else 'DID NOT FAIL'}")
                 if controls_report["independent_of"]:
-                    print("output unchanged by a wrong " + ", ".join(controls_report["independent_of"])
-                          + " on every compared frame")
-                print("controls " + ("ok" if controls_report["ok"] else "NOT ok: the comparison is not evidence"))
+                    print("output bytes unchanged on the frames counted for these re-renders ("
+                          + ", ".join(controls_report["independent_of"]) + ")")
+                print("controls " + ("ok" if controls_report["ok"] else "NOT ok"))
             return exit_code(result, controls_report)
         elif args.command == "strict-import":
             from . import strict_import as si
