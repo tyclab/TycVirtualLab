@@ -1,136 +1,100 @@
-# Execution adapters
+# Connect an execution adapter
 
-An external adapter is a local program that accepts a request filename and an
-output filename. It reads the request, executes one complete stateful scenario,
-writes a `vfl.capture.v1` object, then exits zero. A partial run must fail. There is
-no network protocol, remote service or dependency on a particular emulator.
+An adapter reads a request and writes a capture. Use the [request and response examples](contract.json) and the [synthetic external adapter](../vfl/demo_adapter.py) when building a profile.
 
-## Profile
-
-Profiles use `vfl.profile.v1` with `id`, `input`, `buses`, `backend`, optional
-`settings`, `geometry`, `target` and `firmware`. A target declares `chip`, `isa`
-and `abi`; unspecified identity is not evidence of CPU or calling-convention
-support. Individual adapters can require a specific declared target. The backend argument list can include
-`{request}`, `{capture}` and `{workdir}`. Relative script and firmware paths resolve
-against the profile directory. The default process working directory is a fresh
-private run directory; `backend.cwd` can select another location explicitly.
 Profile and asset keys are closed sets: use their `metadata` objects for private
-annotations, and `backend.options` for adapter-specific configuration. Unknown
-fields such as a misspelled checksum key are rejected.
-
-An external backend declares `execution_kind`, `timeout_s`, optional `env`,
-`hold_file`, `resource_lock`, `queue_timeout_s` and adapter-specific `options`.
+annotations, and `backend.options` for adapter-specific configuration.
+Keep effect selection, palette, brightness, speed and other experiment settings in `profile.settings`; `backend` options are not part of `experiment_sha256`, so two implementations can be compared under the same settings. An adapter must reject unsupported settings or controls rather than silently ignore them.
 Environment additions are local
-configuration and remain private. Firmware assets have `role`, `path` and an
-optional expected `sha256`; an original-firmware claim requires declared assets.
-An asset's optional `format` (`elf`, `esp32`, or `esp8266`) enables bounded image
-inspection and available target checks. The Ghidra backend requires `format: elf`
-on its selected program asset. Parsing a format does not establish runtime support.
-List ROM, relevant initialization files and executable helpers as assets when
+configuration and remain private. List ROM, relevant initialization files and executable helpers as assets when
 they affect reproducibility, not just the main application image.
 
-Keep effect selection, palette, brightness, speed and other experiment settings in
-`profile.settings`. Backend-specific implementation options belong in `backend`.
-The experiment hash deliberately omits the latter so two implementations can be
-compared under the same settings. An adapter must reject unsupported settings or
-controls rather than silently ignore them.
+`geometry.mask` is display only: it does not prove that the backend discarded writes or returned black on reads. If an effect reads previous pixels, implement the hole semantics in the adapter.
 
-An input bus declares a kind, units and range. Output buses declare an ID, number
-of pixels, byte order, and `stage` (`logical` or `driver`). RGB data is a hex string
-of exactly `pixels * 3` bytes in that declared order. Use different buses for
-pre-conversion and final output if both are captured.
+```sh
+python3 -m vfl validate ../experiment/profile.json
+python3 -m vfl doctor ../experiment/profile.json
+python3 -m vfl run ../experiment/profile.json ../experiment/input.json --out ../experiment/run
+python3 -m vfl verify-run ../experiment/run
+```
 
-## Request identity
-
-The request has:
-
-- `schema: vfl.request.v1`
-- `profile` and `trace`: validated full objects
-- `workdir`: the fresh private run directory
-- `request_id`: a fresh 32-character hexadecimal nonce
-- `identities`: `input_sha256`, `profile_sha256`, and `experiment_sha256`
-
-Copy `request_id` and the three identity fields into the returned capture's
-`manifest` **from this request**. The runner rejects missing or conflicting values.
+Copy `request_id` and the three `identities` fields (`input_sha256`, `profile_sha256`, `experiment_sha256`) into the returned capture's `manifest` **from this request**. The runner rejects missing or conflicting values.
 This freshness handshake is not a security boundary against a malicious adapter.
-It binds the response to the request's declared identities; it does not prove
-that the execution consumed every input value or implemented each setting.
-The public Ghidra backend additionally verifies a nonce and SHA256 emitted by
-its script over the exact command bytes executed. Private setting mappings and
-any acknowledged assumptions still require independent review.
 
-`python -m vfl.demo_adapter REQUEST CAPTURE` is a complete synthetic external
-adapter example. Install the package or provide an explicit Python module path
-when running it from a different directory.
+Each external request carries a fresh nonce and input/configuration hashes. The
+adapter must echo them, preventing a stale capture from silently becoming a fresh
+result. Declared assets are hashed before and after execution. A failed run keeps
+its diagnostic files and failed status, but does not produce a final accepted
+capture.
 
-## Capture and read logs
+A partial run must fail. Abort on unsupported instructions, missing assets, exhausted strict input traces,
+unexpected peripheral calls, malformed output, or inability to honor the declared
+clock policy. Preserve raw diagnostics privately.
 
-The capture contains `manifest`, `buses`, `geometry`, `frames` and `events`.
-Its frames must match the input indexes and timestamps exactly. Each frame has a
-`buses` dictionary and optional `state` dictionary of named hex byte sequences.
-State should include all relevant persistent memory, including pixel history and
-heap objects where needed; list any exclusions explicitly.
+Commands run without a
+shell, with a bounded timeout, process-group cleanup, log limits, optional shared
+resource locks, and an optional HOLD file. HOLD is checked before execution and
+while waiting for a lock; it is not a live cancellation switch.
 
-`manifest.state_encoding` defaults to `bytes`: each named state value is the
-hexadecimal encoding of its raw snapshot bytes. With `state_encoding: sha256`,
-each value is the lowercase SHA256 digest of those same raw bytes, computed as
-`hashlib.sha256(bytes.fromhex(raw_snapshot)).hexdigest()`. Hash the decoded bytes,
-not the hexadecimal text, JSON representation, tag, address or other metadata.
-Each configured region must appear in every frame. Hash mismatches identify the
-region; they cannot identify a differing memory offset. Comparison requires both
-captures to use the same state encoding.
+TERM and HUP trigger process-group cleanup, and child processes inherit the
+resource lock. The external runner API must be called from the main Python
+thread so it can install temporary signal handlers. SIGKILL cannot trigger
+cleanup; a surviving backend retains its inherited lock until it exits.
+Descendants that start their own sessions escape process-group cleanup. Use an
+external supervisor or cgroup when forced termination must stop every process.
 
-The manifest declares `profile_id`, `execution_kind`, `backend`, `limitations` and
-boolean capabilities `adc_log`, `clock_log`, `rng_log`, `state`. These describe
-actual instrumentation. Do not synthesize a read log from input values and claim
+## Ghidra
+
+Keep images, ROMs, private state and results outside the source checkout.
+Reusable device address metadata and setup recipes are bundled; vendor
+instruction bytes and palettes are not.
+Use the pinned Ghidra shell for profiles that run original instructions.
+
+```sh
+nix develop .#emulation
+python3 -m vfl doctor ../experiment/profile.json
+```
+
+Declare the ELF in `profile.firmware` with `role: "program"`, `format: "elf"`,
+its local path, and preferably a pinned `sha256`.
+Use the runner's `resource_lock`/`hold_file` for coordination. An optional
+`launcher_role` names a declared executable asset prepended to the Ghidra command;
+`launcher_environment` supplies its string environment variables. This can reuse
+a host's existing CPU/memory/concurrency limiter. `hold_files` must be a list of
+absolute paths and adds private adapter-specific checks before launching. The backend does not invent a host's
+resource policy. Account for any queue wait in the timeout.
+An explicit inner timeout must
+remain shorter than the outer timeout. Large snapshots still consume memory
+and disk even with hashed normalized state.
+
+With hashed state, the
+  original bytes remain in the private protocol output.
+All generated images and captures are temporary/private artifacts.
+
+## Compare results
+
+By default, `compare` requires completed run evidence and verifies the capture
+hash recorded by the runner. Either a run directory or its `capture.json` may be
+supplied. `verify-run` performs that integrity check separately. Standalone
+captures and raw imports require `compare --unverified`; that result is labeled
+unverified and cannot establish that a run completed successfully.
+
+Preserve explicit capability boundaries when adding
+a device; a runnable demonstration is not evidence of original firmware support.
+Substituted RNG/time sources and omitted hardware
+must be listed in a capture's limitations. A backend without real read logging
+must report that capability as false.
+Do not synthesize a read log from input values and claim
 the firmware consumed those values.
 
-Events have `kind` (`adc`, `clock`, `rng`, `stub`, `control`), `frame`, and may
-include `time_us`, `call_site`, `value`, `channel` or other backend details.
-Initialization events use `frame: -1` and `phase: initialization`; normal events
-refer to an existing frame. For deterministic replay, record the read result and
-call site, including the order in which time and random values were consumed.
-
-`compare --events` compares the common observed ADC, clock and RNG streams using
-semantic fields: kind, frame, phase, optional timestamp and returned value;
-ADC also requires channel, clock requires units, and RNG requires `mode` (`raw`
-or `bounded`) plus `bound` for bounded mode. Diagnostic call sites, addresses,
-sequence counters, operation names and internal RNG state are excluded.
-Missing semantic fields cannot establish event equivalence; such captures can
-still be inspected or compared for RGB/state without `--events`.
-Reports include observed and compared counts by kind. A common kind empty on
-both sides is explicitly omitted; a kind observed on only one side fails.
-Event comparison also fails when no common observed kind remains.
-
-## Ghidra dump bridge
-
-`vfl.hsemu.parse_output(commands, output, dialect="emulator")` checks every
-requested dump and returned register record in order, validates byte lengths,
-rejects trap/error records, and requires exactly one final completion marker.
-`dialect="port"` accepts the recovered-program dump syntax without fabricating
-an emulator completion marker; process success must be checked separately.
-
-`capture_from_output` maps configured dump tags into generic bus/state records.
-The private adapter supplies the command file, tag mapping and firmware knowledge.
-The public parser neither loads firmware nor contains a device memory map.
-
-## Geometry and holes
-
-`geometry.points` contains objects `{bus,index,x,y,z}`. `geometry.mask` maps bus
-IDs to boolean arrays. The viewer uses those fields for display only. If an effect
-reads previous pixels, holes may need special semantics during computation; hiding
-them in the viewer is insufficient. Model that behavior in the execution adapter
-and identify whether a stream is logical or physical. Do not treat an estimated
-mesh as a calibrated LED wiring map.
-
-## Failure and comparison
-
-Abort on unsupported instructions, missing assets, exhausted strict input traces,
-unexpected peripheral calls, malformed output, or inability to honor the declared
-clock policy. Preserve raw diagnostics privately. A backend's zero exit code is
-necessary but insufficient: the runner also validates freshness, the complete
-capture, timestamps, bus sizes, capabilities and asset hashes.
-
+Private setting mappings and
+any acknowledged assumptions still require independent review.
 Use the same trace and semantic profile settings for original and recovered code.
 Neither should obtain expected outputs or evolved internal state from the other.
 Shared initialization and peripheral assumptions still need independent checks.
+
+For private capture inspection, export an offline viewer with `python3 -m vfl view ../experiment/run/capture.json --out ../experiment/view.html`.
+The file
+is read locally in the browser; there are no uploads, CDN assets or network
+requests. Exported HTML includes the capture's full manifest, frame state and
+events, so keep it with the private run results.
