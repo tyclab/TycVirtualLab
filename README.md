@@ -35,6 +35,21 @@ firmware image; use an OS/container boundary when needed.
 - [Compare recorded frames](docs/strict.md)
 - [Connect an execution adapter](docs/adapters.md)
 
+## Report a result
+
+Recordings and experiment results stay outside this public repository. Where a result of this tool is written down:
+
+- Name what each side came from, in the words its capture manifest (`backend`, `execution_kind`) or strict side
+  (`source.kind`) records: an emulator run, a host run, a wire recording of a chip, a synthetic capture, a
+  prediction. The tool reads no lamp: what an installed lamp runs or shows needs a device read or a person's
+  judgment, made elsewhere.
+- Give the verdict and exit code as printed. `EXACT` is `strict` with exit 0 only: exit 5 is an `EXACT` whose
+  controls did not fail as required, and `EQUAL-INPUTS-UNRECORDED` is equal bytes with an input nobody recorded.
+  With `compare`'s `equal`, give its `relation` (`repeat` or `two-implementations`) and `verification`
+  (`completed-run` or `unverified`).
+- Call a firmware, port or device result "exact", "verified" or "measured" only next to the raw files that show
+  it: both sides and the stored report.
+
 ## Share the source
 
 The CLI refuses experiment writes inside the source checkout. Source sharing uses

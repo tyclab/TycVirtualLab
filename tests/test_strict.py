@@ -648,8 +648,10 @@ class StrictCliTests(unittest.TestCase):
         code, text, report = self.run_strict(unread(side()), unread(side("port-host")))
         self.assertEqual((code, report["verdict"]), (0, "EXACT"))
         self.assertTrue(text.startswith("verdict EXACT "), text)
-        code, _, report = self.run_strict(unread(side()), unread(side("port-host")), "--controls")
+        code, text, report = self.run_strict(unread(side()), unread(side("port-host")), "--controls")
         self.assertEqual((code, report["controls"]["schema"]), (5, "vfl.strict-controls.v2"))
+        self.assertEqual((report["verdict"], report["exit"]), ("EXACT", 5))
+        self.assertIn("this EXACT was not shown to react to a changed byte and a wrong input: exit 5", text)
 
 
 class OutputStageTests(unittest.TestCase):

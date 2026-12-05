@@ -67,6 +67,7 @@ Matching bytes yield `EXACT` (exit 0) only when every input of every compared fr
   - EXACT (0: every compared byte is equal and every input of every compared frame is recorded on both sides and
     equal, or shown unread).
 
-  With `--controls`, EXACT exits 5 unless the planted fault and at least one wrong-input control fail as required.
-  Without `--controls`, EXACT exits 0. Controls change no other verdict's exit code: they do not make an
-  unrecorded input known, so EQUAL-INPUTS-UNRECORDED exits 7 with or without them.
+  With `--controls`, EXACT exits 5 unless the planted fault and at least one wrong-input control fail as required:
+  an EXACT that exits 5 was not shown to react to a changed byte and a wrong input. Without `--controls`, EXACT
+  exits 0 and no control was run. Controls change no other verdict's exit code: they do not make an unrecorded
+  input known, so EQUAL-INPUTS-UNRECORDED exits 7 with or without them.
