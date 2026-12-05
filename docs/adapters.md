@@ -55,6 +55,13 @@ nix develop .#emulation
 python3 -m vfl doctor ../experiment/profile.json
 ```
 
+A profile for the Ghidra backend sets `backend.kind` to `external`, `backend.execution_kind` to
+`original-firmware` and `backend.command` to `["tycvl-ghidra", "{request}", "{capture}"]` (installed package;
+`["python3", "-m", "vfl.ghidra", "{request}", "{capture}"]` when the package is importable from the run
+directory). Its configuration goes under `backend.options.ghidra`: `launcher_role`, `launcher_environment`,
+`hold_files`, the inner `timeout_s` and `state_encoding` below are keys of that object, which `vfl/ghidra.py`
+validates.
+
 Declare the ELF in `profile.firmware` with `role: "program"`, `format: "elf"`,
 its local path, and preferably a pinned `sha256`.
 Use the runner's `resource_lock`/`hold_file` for coordination. An optional
@@ -78,6 +85,18 @@ hash recorded by the runner. Either a run directory or its `capture.json` may be
 supplied. `verify-run` performs that integrity check separately. Standalone
 captures and raw imports require `compare --unverified`; that result is labeled
 unverified and cannot establish that a run completed successfully.
+
+`compare` reports a `verdict`: `equal` (exit 0), `different` (exit 1, with `first_difference`) or `inconclusive`
+(exit 3, with `inconclusive_reasons`); a comparison it refuses (incomparable identity, missing run evidence) exits 2.
+`equal` is given only when the comparison carries information: at least one frame has light in it, the two captures
+come from two implementations (backend, tool version, tool source or runtime assets differ), no side logged reads of
+an input (`adc`, `clock`, `rng`) that the other, able to log them, never read, and no side requested sound without
+an observed read. Otherwise the verdict is `inconclusive` with its reasons (`no-frames`, `all-black`,
+`same-capture`, `same-implementation`, `input-use-adc`, `input-use-clock`, `input-use-rng`,
+`sound-requested-no-read`). Two runs of one implementation are a repeatability check and must be declared with
+`--repeat`; `equal` then says only that the implementation repeats itself. An `equal` or `inconclusive` report
+carries the counts it rests on (`information`: frames, frames with light, distinct frames, reads per side); a
+`different` report stops at the first difference and carries none.
 
 Preserve explicit capability boundaries when adding
 a device; a runnable demonstration is not evidence of original firmware support.
