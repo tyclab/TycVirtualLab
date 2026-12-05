@@ -22,6 +22,8 @@ python3 -m vfl device prepare hypercube --firmware /path/to/application.bin \
   --rom /path/to/esp8266.rom --build-dir ../experiment/image --out ../experiment/profile.json
 ```
 
+`--rom` accepts two ESP8266 ROM files by SHA256 only (`ROM_SOURCES` in `vfl/devices/hypercube.py`). The public reference image has SHA256 `32f199bf10da9a08c6c4e1b556b29c7606656b8a6d04e4f17d5afa74e5d98c68`. Its match to a particular controller's mask ROM remains unverified. [Reference image at the pinned revision](https://github.com/gschorcht/qemu-xtensa/blob/afdb2baa7a0779a07186a93f8e95f5be2d6c86d0/pc-bios/esp8266.rom)
+
 Use `--headless` when Ghidra is not on `PATH`, and `--limiter`/`--hold-file` for a shared emulator rig. The generated ELF still contains the user's proprietary firmware and must stay private.
 The input is a set of ADC bands at the firmware's MSGEQ7 read boundary. The capture ends at the driver buffers.
 

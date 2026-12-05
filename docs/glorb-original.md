@@ -23,7 +23,7 @@ python3 -m vfl compare ../experiment/original-run ../experiment/host-run
 ## Measure the receiver and FFT routines
 
 ```sh
-python3 -m vfl device glorb-audio --firmware /path/to/application.bin \
+python3 -m vfl device glorb-audio --firmware /path/to/factory-application.bin /path/to/port-application.bin \
   --bootloader /path/to/bootloader.bin --qemu /path/to/qemu-system-xtensa \
   --gdb /path/to/xtensa-esp32s3-elf-gdb --rom-dir /path/to/share/qemu \
   --out ../experiment/pcm-spectrum.json
@@ -32,4 +32,4 @@ python3 -m vfl device glorb-audio --firmware /path/to/application.bin \
 A local QEMU with networking disabled boots an ephemeral single-partition flash.
 The `routine-diagnostic` report records filtered PCM and spectra for built-in signed 16-bit tones at 22,050 Hz (86.13 Hz and 689.06 Hz, each with the filter on and bypassed, plus a short and a failed read) supplied at the driver boundary; the command takes no PCM input. Electrical microphone input, application scheduling and LED output are outside this run. [Supported application images](../vfl/devices/glorb_audio.py).
 
-The factory and WLED ports use different FFT window functions, so equal filtered samples can still give different spectra: read `same_filtered_buffer` and `same_spectrum` separately.
+With the GLORB.1.3 factory image and at least one other supported image in the same run, `comparison_to_factory` counts per case the blocks with the same filtered buffer and the same spectrum. The factory and WLED ports use different FFT window functions, so equal filtered samples can still give different spectra: read `same_filtered_buffer` and `same_spectrum` separately.
