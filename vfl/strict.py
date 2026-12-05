@@ -56,8 +56,8 @@ ORDERS = {"RGB", "GRB", "BGR", "RBG", "GBR", "BRG"}
 # The shortest silence that may stand for a reset: the quiet before a recording's origin and the gap after claimed
 # boot frames. The bench recordings show frame periods of 22-24 ms, stalls of up to 72 ms (port, 2 recordings),
 # 373 ms (Exoy chip) and 828 ms (factory GLORB, after wire frame 49 in all 4 Running recordings), and boot gaps of
-# 975 and 985 ms (port, WLED 16.0.1) after the black boot frame. 500 ms is 20 frame periods and half the measured boot
-# gap. A gap alone never proves a boot (the factory stall is longer): boot frames must also be black from wire frame 0.
+# 975 and 985 ms (port, WLED 16.0.1) after the black boot frame. 500 ms is 20 frame periods and half the boot gap
+# those recordings show. A gap alone never proves a boot (the factory stall is longer): boot frames must also be black from wire frame 0.
 MIN_GAP_MS = 500.0
 
 

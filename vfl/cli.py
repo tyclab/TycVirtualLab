@@ -348,6 +348,7 @@ def main(argv=None):
                 controls_report = strict_controls(left, right, pairing=args.pairing, window=window,
                                                   rerenders=[load_side(p) for p in args.rerender])
                 report["controls"] = controls_report
+            report["exit"] = exit_code(result, controls_report)
             if args.out:
                 write_json(private_path(args.out), report)
             for line in lines(result):
@@ -379,6 +380,8 @@ def main(argv=None):
                     print("output bytes unchanged on the frames counted for these re-renders ("
                           + ", ".join(controls_report["independent_of"]) + ")")
                 print("controls " + ("ok" if controls_report["ok"] else "NOT ok"))
+                if result["verdict"] == "EXACT" and not controls_report["ok"]:
+                    print("this EXACT was not shown to react to a changed byte and a wrong input: exit 5")
             return exit_code(result, controls_report)
         elif args.command == "strict-import":
             from . import strict_import as si
