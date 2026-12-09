@@ -11,7 +11,7 @@ from pathlib import Path
 from .model import LabError, canonical, file_digest, load_json, private_path, require
 
 MANIFEST = "source-manifest.json"
-ROOT_FILES = {"README.md", "LICENSE", "pyproject.toml", "flake.nix", "flake.lock", ".gitignore", "Makefile", MANIFEST}
+ROOT_FILES = {"README.md", "AGENTS.md", "LICENSE", "pyproject.toml", "flake.nix", "flake.lock", ".gitignore", "Makefile", MANIFEST}
 TEXT_EXTENSIONS = {".py", ".md", ".js", ".html", ".css", ".toml", ".nix", ".json", ".yml", ".yaml", ".java", ".h", ".cpp", ".c", ".ld"}
 PRIVATE_PATTERNS = [
     re.compile(r"/home/[A-Za-z0-9_.-]+/"),
